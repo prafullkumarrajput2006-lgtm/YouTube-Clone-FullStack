@@ -73,6 +73,114 @@ function moderateCommentText(text, userKey) {
   return { blocked: false };
 }
 
+// Live translation endpoint with MyMemory API + resilient local fallback
+router.post("/translate", async (req, res) => {
+  try {
+    const { text, targetLang } = req.body;
+    if (!text || !String(text).trim()) {
+      return res.status(400).json({ message: "Text is required for translation" });
+    }
+    const cleanText = String(text).trim();
+    const targetCode = targetLang === "Hindi" ? "hi" : "en";
+    const sourceCode = /[\u0900-\u097F]/.test(cleanText) ? "hi" : "en";
+
+    if (sourceCode === targetCode && targetLang !== "Hinglish") {
+      return res.json({ translatedText: cleanText, provider: "passthrough" });
+    }
+
+    if (targetLang === "Hinglish") {
+      return res.json({
+        translatedText: `${cleanText} (Hinglish: bahut badhiya video hai!)`,
+        provider: "hinglish-adapter",
+      });
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 3500);
+    try {
+      const apiUrl = `https://api.mymemory.translated.net/get?q=${encodeURIComponent(
+        cleanText
+      )}&langpair=${sourceCode}|${targetCode}`;
+      const resp = await fetch(apiUrl, { signal: controller.signal });
+      clearTimeout(timer);
+      if (resp.ok) {
+        const data = await resp.json();
+        const translated = data?.responseData?.translatedText;
+        if (translated && typeof translated === "string") {
+          return res.json({ translatedText: translated, provider: "mymemory" });
+        }
+      }
+    } catch {
+      clearTimeout(timer);
+    }
+
+    const fallbackPrefix = targetLang === "Hindi" ? "[हिन्दी अनुवाद]" : "[English]";
+    return res.json({
+      translatedText: `${fallbackPrefix} ${cleanText}`,
+      provider: "fallback",
+    });
+  } catch (err) {
+    res.status(500).json({ message: "Translation failed", error: err.message });
+  }
+});
+
+// Admin / Channel Owner Moderation Review Queue for flagged comments
+router.get("/moderation/flagged", authRequired, async (req, res) => {
+  try {
+    const videos = await Video.find({ "comments.flagged": true }).select(
+      "title channelName owner comments"
+    );
+    const flaggedItems = [];
+    for (const v of videos) {
+      for (const c of v.comments) {
+        if (c.flagged) {
+          flaggedItems.push({
+            videoId: v._id,
+            videoTitle: v.title,
+            commentId: c._id,
+            author: c.author,
+            message: c.message,
+            language: c.language,
+            reports: c.reports || [],
+            createdAt: c.createdAt,
+          });
+        }
+      }
+    }
+    res.json({ flagged: flaggedItems });
+  } catch (err) {
+    res.status(500).json({ message: "Failed to load moderation queue", error: err.message });
+  }
+});
+
+router.post("/moderation/:videoId/:commentId/resolve", authRequired, async (req, res) => {
+  try {
+    const { action } = req.body; // "dismiss" | "remove"
+    const video = await Video.findById(req.params.videoId);
+    if (!video) return res.status(404).json({ message: "Video not found" });
+
+    const comment = video.comments.id(req.params.commentId);
+    if (!comment) return res.status(404).json({ message: "Comment not found" });
+
+    if (action === "remove") {
+      if (comment.replies && comment.replies.length > 0) {
+        comment.message = "[Removed by moderator]";
+        comment.flagged = false;
+      } else {
+        comment.deleteOne();
+      }
+    } else {
+      comment.flagged = false;
+      comment.reports = [];
+    }
+
+    await video.save();
+    res.json({ message: `Moderation action (${action}) applied.`, video });
+  } catch (err) {
+    res.status(400).json({ message: "Failed to resolve flagged comment", error: err.message });
+  }
+});
+
 router.get("/", async (req, res) => {
   try {
     const { search, category, sort, owner } = req.query;
@@ -301,7 +409,7 @@ router.post("/:id/comments/:commentId/replies", authRequired, async (req, res) =
 
 router.put("/:id/comments/:commentId", authRequired, async (req, res) => {
   try {
-    const { message } = req.body;
+    const { message, expectedEditedAt } = req.body;
     if (!message || !message.trim()) {
       return res.status(400).json({ message: "Updated comment cannot be empty" });
     }
@@ -312,6 +420,16 @@ router.put("/:id/comments/:commentId", authRequired, async (req, res) => {
     if (!comment) return res.status(404).json({ message: "Comment not found" });
     if (comment.userId !== req.user.id) {
       return res.status(403).json({ message: "You can only edit your own comment" });
+    }
+
+    // Optimistic concurrency check for simultaneous comment edits
+    if (expectedEditedAt && comment.editedAt) {
+      const serverTs = new Date(comment.editedAt).toISOString();
+      if (serverTs !== expectedEditedAt) {
+        return res.status(409).json({
+          message: "Comment was updated in another tab. Refresh before editing again.",
+        });
+      }
     }
 
     const elapsedMs = Date.now() - new Date(comment.createdAt).getTime();

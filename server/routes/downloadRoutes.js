@@ -91,6 +91,17 @@ router.post("/:videoId", authRequired, async (req, res) => {
     const video = await Video.findById(req.params.videoId);
     if (!video) return res.status(404).json({ message: "Video not found" });
 
+    const { deviceId, requireTrustedDevice } = req.body || {};
+    if (requireTrustedDevice && Array.isArray(user.trustedDevices) && user.trustedDevices.length > 0) {
+      const isTrusted = user.trustedDevices.some((d) => d.deviceId === deviceId);
+      if (!isTrusted) {
+        return res.status(403).json({
+          code: "UNTRUSTED_DEVICE",
+          message: "Downloads are restricted to your registered trusted devices.",
+        });
+      }
+    }
+
     const { plan, dailyLimit } = await resolveEffectivePlan(user);
     const dayKey = getIstDayKey();
     const usedToday = await DownloadAudit.countDocuments({
@@ -188,6 +199,7 @@ router.post("/:videoId", authRequired, async (req, res) => {
 router.get("/history", authRequired, async (req, res) => {
   try {
     const logs = await DownloadAudit.find({ userId: req.user.id })
+      .populate("videoId", "thumbnailUrl videoUrl category channelName")
       .sort({ createdAt: -1 })
       .limit(30);
     res.json({ logs });

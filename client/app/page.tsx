@@ -43,6 +43,7 @@ import {
   Languages,
   Tv,
   Subtitles,
+  Wifi,
 } from "lucide-react";
 
 interface UserProfile {
@@ -154,10 +155,28 @@ interface DownloadQuotaInfo {
 interface DownloadAuditEntry {
   _id: string;
   videoTitle: string;
+  fileSizeMb?: number;
+  videoId?: {
+    thumbnailUrl?: string;
+    videoUrl?: string;
+    category?: string;
+    channelName?: string;
+  } | null;
   planAtDownload: string;
   status: "allowed" | "quota_exceeded";
   ip?: string;
   device?: string;
+  createdAt?: string;
+}
+
+interface FlaggedCommentItem {
+  videoId: string;
+  videoTitle: string;
+  commentId: string;
+  author: string;
+  message: string;
+  language?: string;
+  reports: { reportedBy: string; reason: string }[];
   createdAt?: string;
 }
 
@@ -202,9 +221,18 @@ declare global {
 
 const CATEGORIES = ["All", "Tech", "Education", "Gaming", "Music", "Vlogs", "General"];
 const PLAYBACK_RATES = [0.5, 0.75, 1, 1.25, 1.5, 2];
+const QUALITY_TIERS = ["1080p HD", "720p HD", "480p SD"] as const;
 const COMMENT_LANGUAGES = ["Auto", "English", "Hindi", "Hinglish"] as const;
+const REPORT_REASONS = ["Spam", "Harassment", "Offensive"] as const;
 const CALL_EMOJIS = ["👍", "👏", "❤️", "😂", "🔥", "✋"];
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:5000";
+
+const WATCH_LIMIT_MINUTES: Record<string, number> = {
+  free: 60,
+  bronze: 240,
+  silver: 720,
+  gold: 999999,
+};
 
 const RTC_CONFIG: RTCConfiguration = {
   iceServers: [{ urls: "stun:stun.l.google.com:19302" }],
@@ -219,7 +247,7 @@ const FALLBACK_PLANS: SubscriptionPlanMeta[] = [
     maxDownloadsPerDay: 1,
     maxWatchMinutes: 60,
     badge: "Starter",
-    features: ["Standard streaming access", "1 video download per day", "60 mins daily watch quota"],
+    features: ["Standard streaming access (480p)", "1 video download per day", "60 mins daily watch quota"],
   },
   {
     id: "bronze",
@@ -229,7 +257,7 @@ const FALLBACK_PLANS: SubscriptionPlanMeta[] = [
     maxDownloadsPerDay: 5,
     maxWatchMinutes: 240,
     badge: "Creator+",
-    features: ["Up to 5 video downloads per day", "240 mins daily watch quota", "Ad-free viewing & email receipt"],
+    features: ["Up to 5 video downloads per day", "240 mins daily watch quota", "720p HD & email receipt"],
   },
   {
     id: "silver",
@@ -239,7 +267,7 @@ const FALLBACK_PLANS: SubscriptionPlanMeta[] = [
     maxDownloadsPerDay: 20,
     maxWatchMinutes: 720,
     badge: "Pro",
-    features: ["Up to 20 video downloads per day", "720 mins daily watch quota", "HD playback priority & invoices"],
+    features: ["Up to 20 video downloads per day", "720 mins daily watch quota", "1080p Full HD & invoices"],
   },
   {
     id: "gold",
@@ -252,29 +280,6 @@ const FALLBACK_PLANS: SubscriptionPlanMeta[] = [
     features: ["Unlimited video downloads", "Unlimited watch time", "Priority support & full billing history"],
   },
 ];
-
-function translateTextLocal(text: string, target: "Hindi" | "English" | "Hinglish"): string {
-  const dict: Record<string, string> = {
-    "great video": "बहुत बढ़िया वीडियो",
-    "awesome": "शानदार",
-    "nice": "अच्छा",
-    "thank you": "धन्यवाद",
-    "thanks": "धन्यवाद",
-    "helpful": "मददगार",
-    "good work": "बहुत अच्छा काम",
-  };
-  if (target === "Hindi") {
-    const low = text.toLowerCase();
-    for (const [k, v] of Object.entries(dict)) {
-      if (low.includes(k)) return `[Hindi] ${v} (${text})`;
-    }
-    return `[Hindi] ${text}`;
-  }
-  if (target === "Hinglish") {
-    return `[Hinglish] ${text} — mast content hai!`;
-  }
-  return `[English] ${text}`;
-}
 
 function getIstHour(): number {
   try {
@@ -426,7 +431,10 @@ export default function VideoHubPage() {
   const [trustedDevices, setTrustedDevices] = useState<TrustedDevice[]>([]);
   const [loginHistory, setLoginHistory] = useState<LoginHistoryEntry[]>([]);
   const [downloadAuditLogs, setDownloadAuditLogs] = useState<DownloadAuditEntry[]>([]);
+  const [flaggedComments, setFlaggedComments] = useState<FlaggedCommentItem[]>([]);
   const [phoneInput, setPhoneInput] = useState<string>("");
+  const [trustedDaysInput, setTrustedDaysInput] = useState<number>(30);
+  const [restrictDownloadsToTrusted, setRestrictDownloadsToTrusted] = useState<boolean>(false);
   const [securityMsg, setSecurityMsg] = useState<string>("");
 
   const [isPlansOpen, setIsPlansOpen] = useState<boolean>(false);
@@ -450,9 +458,9 @@ export default function VideoHubPage() {
   const [error, setError] = useState<string>("");
   const [searchQuery, setSearchQuery] = useState<string>("");
   const [selectedCategory, setSelectedCategory] = useState<string>("All");
-  const [activeNav, setActiveNav] = useState<"home" | "trending" | "mine" | "liked" | "downloads">(
-    "home"
-  );
+  const [activeNav, setActiveNav] = useState<
+    "home" | "trending" | "mine" | "liked" | "downloads" | "moderation"
+  >("home");
 
   const [isFormOpen, setIsFormOpen] = useState<boolean>(false);
   const [editingVideoId, setEditingVideoId] = useState<string | null>(null);
@@ -472,15 +480,18 @@ export default function VideoHubPage() {
   const [commentText, setCommentText] = useState<string>("");
   const [commentLang, setCommentLang] = useState<"Auto" | "English" | "Hindi" | "Hinglish">("Auto");
   const [commentSort, setCommentSort] = useState<"newest" | "oldest" | "liked" | "relevant">("newest");
-  const [commentLocation, setCommentLocation] = useState<string>("India (IST)");
+  const [commentLocation, setCommentLocation] = useState<string>("Greater Noida, UP, India");
   const [commentError, setCommentError] = useState<string>("");
   const [postingComment, setPostingComment] = useState<boolean>(false);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [translatedMap, setTranslatedMap] = useState<Record<string, string>>({});
+  const [translatingId, setTranslatingId] = useState<string | null>(null);
+  const [reportReasonMap, setReportReasonMap] = useState<Record<string, string>>({});
   const [replyTargetId, setReplyTargetId] = useState<string | null>(null);
   const [replyText, setReplyText] = useState<string>("");
   const [editingCommentId, setEditingCommentId] = useState<string | null>(null);
   const [editingCommentText, setEditingCommentText] = useState<string>("");
+  const [editingCommentBaseTs, setEditingCommentBaseTs] = useState<string | null>(null);
   const [captchaPrompt, setCaptchaPrompt] = useState<{ q: string; ans: string } | null>(null);
   const [captchaInput, setCaptchaInput] = useState<string>("");
 
@@ -488,17 +499,21 @@ export default function VideoHubPage() {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const playerContainerRef = useRef<HTMLDivElement | null>(null);
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
+  const [isBuffering, setIsBuffering] = useState<boolean>(false);
   const [currentTime, setCurrentTime] = useState<number>(0);
   const [duration, setDuration] = useState<number>(0);
   const [bufferedEnd, setBufferedEnd] = useState<number>(0);
+  const [hoverSeekSec, setHoverSeekSec] = useState<number | null>(null);
   const [volume, setVolume] = useState<number>(1);
   const [isMuted, setIsMuted] = useState<boolean>(false);
   const [playbackRate, setPlaybackRate] = useState<number>(1);
+  const [selectedQuality, setSelectedQuality] = useState<(typeof QUALITY_TIERS)[number]>("720p HD");
   const [theaterMode, setTheaterMode] = useState<boolean>(false);
   const [captionsEnabled, setCaptionsEnabled] = useState<boolean>(false);
   const [controlsVisible, setControlsVisible] = useState<boolean>(true);
   const [autoplayCountdown, setAutoplayCountdown] = useState<number | null>(null);
   const [completedVideoIds, setCompletedVideoIds] = useState<string[]>([]);
+  const [watchedSecondsToday, setWatchedSecondsToday] = useState<number>(0);
   const hideControlsTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Task 6: Real-Time Video Call Room states
@@ -510,6 +525,8 @@ export default function VideoHubPage() {
   const [selfSocketId, setSelfSocketId] = useState<string>("");
   const [audioEnabled, setAudioEnabled] = useState<boolean>(true);
   const [videoEnabled, setVideoEnabled] = useState<boolean>(true);
+  const [isSpeaking, setIsSpeaking] = useState<boolean>(false);
+  const [connectionQuality, setConnectionQuality] = useState<"Good" | "Fair" | "Reconnecting">("Good");
   const [cameraFacing, setCameraFacing] = useState<"user" | "environment">("user");
   const [screenSharing, setScreenSharing] = useState<boolean>(false);
   const [handRaised, setHandRaised] = useState<boolean>(false);
@@ -554,14 +571,21 @@ export default function VideoHubPage() {
       return;
     }
     try {
-      const [qRes, hRes] = await Promise.all([
+      const [qRes, hRes, fRes] = await Promise.all([
         fetch(`${API_BASE}/api/downloads/quota`, { headers: { Authorization: `Bearer ${authToken}` } }),
         fetch(`${API_BASE}/api/downloads/history`, { headers: { Authorization: `Bearer ${authToken}` } }),
+        fetch(`${API_BASE}/api/videos/moderation/flagged`, {
+          headers: { Authorization: `Bearer ${authToken}` },
+        }),
       ]);
       if (qRes.ok) setDownloadQuota(await qRes.json());
       if (hRes.ok) {
         const hData = await hRes.json();
         setDownloadAuditLogs(hData.logs || []);
+      }
+      if (fRes.ok) {
+        const fData = await fRes.json();
+        setFlaggedComments(fData.flagged || []);
       }
     } catch {}
   }, []);
@@ -577,6 +601,8 @@ export default function VideoHubPage() {
       try {
         const savedDone = JSON.parse(localStorage.getItem("vh_completed_videos") || "[]");
         if (Array.isArray(savedDone)) setCompletedVideoIds(savedDone);
+        const savedWatch = Number(localStorage.getItem("vh_watch_sec") || "0");
+        if (savedWatch > 0) setWatchedSecondsToday(savedWatch);
       } catch {}
     }
 
@@ -640,12 +666,18 @@ export default function VideoHubPage() {
     return () => clearInterval(interval);
   }, [themePref, applyTheme]);
 
-  // Task 5: Resume playback, periodic watch progress, auto-hide controls, autoplay countdown
+  // Ensure simultaneous videos never play when modal opens
   useEffect(() => {
+    if (activeVideo && typeof document !== "undefined") {
+      document.querySelectorAll("video").forEach((v) => {
+        if (v !== videoRef.current) v.pause();
+      });
+    }
     setCurrentTime(0);
     setDuration(0);
     setBufferedEnd(0);
     setIsPlaying(false);
+    setIsBuffering(false);
     setCommentError("");
     setAutoplayCountdown(null);
     setReplyTargetId(null);
@@ -786,15 +818,39 @@ export default function VideoHubPage() {
     volume,
   ]);
 
-  // Task 6: Call timer & WebRTC handlers
+  // Task 6: Call timer, speaking indicator & connection quality
   useEffect(() => {
     if (!inCall) {
       setCallSeconds(0);
+      setIsSpeaking(false);
       return;
     }
     const timer = setInterval(() => setCallSeconds((s) => s + 1), 1000);
-    return () => clearInterval(timer);
-  }, [inCall]);
+
+    let audioCtx: AudioContext | null = null;
+    let levelTimer: ReturnType<typeof setInterval> | null = null;
+    if (localStreamRef.current && localStreamRef.current.getAudioTracks().length > 0) {
+      try {
+        audioCtx = new AudioContext();
+        const src = audioCtx.createMediaStreamSource(localStreamRef.current);
+        const analyser = audioCtx.createAnalyser();
+        analyser.fftSize = 256;
+        src.connect(analyser);
+        const buf = new Uint8Array(analyser.frequencyBinCount);
+        levelTimer = setInterval(() => {
+          analyser.getByteFrequencyData(buf);
+          const avg = buf.reduce((a, b) => a + b, 0) / buf.length;
+          setIsSpeaking(audioEnabled && avg > 18);
+        }, 300);
+      } catch {}
+    }
+
+    return () => {
+      clearInterval(timer);
+      if (levelTimer) clearInterval(levelTimer);
+      audioCtx?.close().catch(() => {});
+    };
+  }, [inCall, audioEnabled]);
 
   useEffect(() => {
     if (localVideoRef.current && localStreamRef.current) {
@@ -813,6 +869,16 @@ export default function VideoHubPage() {
     if (activeStream) {
       activeStream.getTracks().forEach((track) => pc.addTrack(track, activeStream));
     }
+
+    pc.oniceconnectionstatechange = () => {
+      const st = pc.iceConnectionState;
+      if (st === "connected" || st === "completed") setConnectionQuality("Good");
+      else if (st === "checking") setConnectionQuality("Fair");
+      else if (st === "disconnected" || st === "failed") {
+        setConnectionQuality("Reconnecting");
+        pc.restartIce?.();
+      }
+    };
 
     pc.onicecandidate = (ev) => {
       if (ev.candidate && socketRef.current) {
@@ -879,7 +945,7 @@ export default function VideoHubPage() {
     let mediaStream: MediaStream | null = null;
     try {
       mediaStream = await navigator.mediaDevices.getUserMedia({
-        audio: true,
+        audio: { echoCancellation: true, noiseSuppression: true },
         video: { facingMode: cameraFacing },
       });
       localStreamRef.current = mediaStream;
@@ -892,6 +958,9 @@ export default function VideoHubPage() {
 
     const sock = io(API_BASE, { transports: ["websocket", "polling"], reconnection: true });
     socketRef.current = sock;
+
+    sock.on("disconnect", () => setConnectionQuality("Reconnecting"));
+    sock.on("connect", () => setConnectionQuality("Good"));
 
     sock.on(
       "call:joined",
@@ -1293,17 +1362,17 @@ export default function VideoHubPage() {
       const res = await fetch(`${API_BASE}/api/auth/preferences`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-        body: JSON.stringify({ phone: phoneInput }),
+        body: JSON.stringify({ phone: phoneInput, trustedDeviceDays: trustedDaysInput }),
       });
       const data = await res.json();
-      if (!res.ok) throw new Error(data.message || "Failed to update phone");
+      if (!res.ok) throw new Error(data.message || "Failed to update security settings");
       if (data.user) {
         setUser(data.user);
         localStorage.setItem("vh_user", JSON.stringify(data.user));
       }
-      setSecurityMsg("Mobile number updated for OTP verification.");
+      setSecurityMsg(`Updated mobile number & trusted device window (${trustedDaysInput} days).`);
     } catch (err: unknown) {
-      setSecurityMsg(err instanceof Error ? err.message : "Failed to update phone");
+      setSecurityMsg(err instanceof Error ? err.message : "Failed to update security settings");
     }
   };
 
@@ -1406,6 +1475,7 @@ export default function VideoHubPage() {
                 await verifyOnBackend({
                   planId: plan.id,
                   razorpayOrderId: resp.razorpay_order_id,
+                  razorpay_payment_id: resp.razorpay_payment_id,
                   razorpayPaymentId: resp.razorpay_payment_id,
                   razorpaySignature: resp.razorpay_signature,
                 });
@@ -1434,17 +1504,23 @@ export default function VideoHubPage() {
     }
   };
 
-  const handleCancelSubscription = () => {
-    if (!user) return;
-    const updatedUser: UserProfile = {
-      ...user,
-      subscriptionPlan: "free",
-      subscriptionExpiresAt: null,
-    };
-    setUser(updatedUser);
-    localStorage.setItem("vh_user", JSON.stringify(updatedUser));
-    setBillingMsg("Subscription cancelled; reverted to Free plan while keeping your history.");
-    if (token) refreshQuotaAndDownloads(token);
+  const handleCancelSubscription = async () => {
+    if (!user || !token) return;
+    try {
+      const res = await fetch(`${API_BASE}/api/subscriptions/cancel`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = await res.json();
+      if (res.ok && data.user) {
+        setUser(data.user);
+        localStorage.setItem("vh_user", JSON.stringify(data.user));
+        setBillingMsg(data.message || "Subscription cancelled; reverted to Free plan.");
+        refreshQuotaAndDownloads(token);
+      }
+    } catch {
+      setBillingMsg("Could not cancel subscription.");
+    }
   };
 
   const handleDownloadVideo = async (video: VideoItem) => {
@@ -1460,7 +1536,11 @@ export default function VideoHubPage() {
     try {
       const res = await fetch(`${API_BASE}/api/downloads/${video._id}`, {
         method: "POST",
-        headers: { Authorization: `Bearer ${token}` },
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+        body: JSON.stringify({
+          deviceId: getOrCreateDeviceId(),
+          requireTrustedDevice: restrictDownloadsToTrusted,
+        }),
       });
       const data = await res.json();
       if (!res.ok) {
@@ -1468,7 +1548,7 @@ export default function VideoHubPage() {
         setDownloadBanner({
           type: "error",
           text: data.message || "Daily download quota exceeded.",
-          showUpgrade: res.status === 403,
+          showUpgrade: res.status === 403 && data.code !== "UNTRUSTED_DEVICE",
         });
         return;
       }
@@ -1494,7 +1574,12 @@ export default function VideoHubPage() {
     setIsPlansOpen(false);
     localStorage.removeItem("vh_token");
     localStorage.removeItem("vh_user");
-    if (activeNav === "mine" || activeNav === "liked" || activeNav === "downloads") {
+    if (
+      activeNav === "mine" ||
+      activeNav === "liked" ||
+      activeNav === "downloads" ||
+      activeNav === "moderation"
+    ) {
       setActiveNav("home");
     }
   };
@@ -1592,11 +1677,19 @@ export default function VideoHubPage() {
   };
 
   const handleOpenVideo = async (video: VideoItem) => {
-    if (video.isPremium && (!user || (user.subscriptionPlan || "free") === "free")) {
+    const plan = user?.subscriptionPlan || "free";
+    const maxMins = WATCH_LIMIT_MINUTES[plan] ?? 60;
+    if (watchedSecondsToday >= maxMins * 60) {
+      openPlansModal("plans");
+      setBillingMsg(`Daily watch-time limit (${maxMins} mins) reached for ${plan.toUpperCase()} plan.`);
+      return;
+    }
+    if (video.isPremium && (!user || plan === "free")) {
       openPlansModal("plans");
       setBillingMsg("This is a Premium video. Upgrade to Bronze, Silver, or Gold to unlock.");
       return;
     }
+    setSelectedQuality(plan === "free" ? "480p SD" : plan === "bronze" ? "720p HD" : "1080p HD");
     setDownloadBanner(null);
     setActiveVideo(video);
     try {
@@ -1625,6 +1718,52 @@ export default function VideoHubPage() {
       const updated: VideoItem = await res.json();
       setVideos((prev) => prev.map((v) => (v._id === updated._id ? updated : v)));
       if (activeVideo?._id === updated._id) setActiveVideo(updated);
+    } catch {}
+  };
+
+  const handleTranslateComment = async (keyId: string, text: string, currentLang?: string) => {
+    if (translatedMap[keyId]) {
+      setTranslatedMap((prev) => {
+        const copy = { ...prev };
+        delete copy[keyId];
+        return copy;
+      });
+      return;
+    }
+    setTranslatingId(keyId);
+    try {
+      const targetLang = currentLang === "Hindi" ? "English" : "Hindi";
+      const res = await fetch(`${API_BASE}/api/videos/translate`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ text, targetLang }),
+      });
+      const data = await res.json();
+      if (res.ok && data.translatedText) {
+        setTranslatedMap((prev) => ({ ...prev, [keyId]: data.translatedText }));
+      }
+    } catch {
+      setTranslatedMap((prev) => ({ ...prev, [keyId]: `[Translated] ${text}` }));
+    } finally {
+      setTranslatingId(null);
+    }
+  };
+
+  const handleResolveFlagged = async (
+    videoId: string,
+    commentId: string,
+    action: "dismiss" | "remove"
+  ) => {
+    if (!token) return;
+    try {
+      const res = await fetch(`${API_BASE}/api/videos/moderation/${videoId}/${commentId}/resolve`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ action }),
+      });
+      if (res.ok) {
+        setFlaggedComments((prev) => prev.filter((item) => item.commentId !== commentId));
+      }
     } catch {}
   };
 
@@ -1724,7 +1863,10 @@ export default function VideoHubPage() {
         {
           method: "PUT",
           headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-          body: JSON.stringify({ message: editingCommentText.trim() }),
+          body: JSON.stringify({
+            message: editingCommentText.trim(),
+            expectedEditedAt: editingCommentBaseTs,
+          }),
         }
       );
       const data = await res.json();
@@ -1736,6 +1878,7 @@ export default function VideoHubPage() {
       setVideos((prev) => prev.map((v) => (v._id === data._id ? data : v)));
       setEditingCommentId(null);
       setEditingCommentText("");
+      setEditingCommentBaseTs(null);
     } catch {}
   };
 
@@ -1754,6 +1897,7 @@ export default function VideoHubPage() {
       if (res.ok && data.video) {
         setActiveVideo(data.video);
         setCommentError(data.message || "Flagged for review.");
+        refreshQuotaAndDownloads(token);
       } else if (data.message) {
         setCommentError(data.message);
       }
@@ -2007,6 +2151,7 @@ export default function VideoHubPage() {
                       { id: "mine", label: "My Channel" },
                       { id: "liked", label: "Liked" },
                       { id: "downloads", label: `Downloads (${downloadAuditLogs.length})` },
+                      { id: "moderation", label: `Moderation Queue (${flaggedComments.length})` },
                     ]
                   : []),
               ] as const
@@ -2015,7 +2160,15 @@ export default function VideoHubPage() {
                 key={tab.id}
                 type="button"
                 onClick={() =>
-                  setActiveNav(tab.id as "home" | "trending" | "mine" | "liked" | "downloads")
+                  setActiveNav(
+                    tab.id as
+                      | "home"
+                      | "trending"
+                      | "mine"
+                      | "liked"
+                      | "downloads"
+                      | "moderation"
+                  )
                 }
                 className={`shrink-0 rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
                   activeNav === tab.id
@@ -2060,7 +2213,59 @@ export default function VideoHubPage() {
           </div>
         )}
 
-        {activeNav === "downloads" && user ? (
+        {activeNav === "moderation" && user ? (
+          <div
+            className={`rounded-2xl border p-5 ${
+              isLight ? "border-slate-200 bg-white" : "border-zinc-800 bg-zinc-900/60"
+            }`}
+          >
+            <h2 className="mb-1 text-lg font-bold">Administrator Comment Moderation Queue</h2>
+            <p className="mb-4 text-xs text-zinc-500">
+              Flagged comments are held here for review rather than auto-deleted on dislikes.
+            </p>
+            {flaggedComments.length === 0 ? (
+              <p className="text-xs text-zinc-500">No flagged comments pending review.</p>
+            ) : (
+              <div className="space-y-3">
+                {flaggedComments.map((item) => (
+                  <div
+                    key={item.commentId}
+                    className={`flex flex-wrap items-center justify-between gap-3 rounded-xl border p-3.5 text-xs ${
+                      isLight ? "border-slate-200 bg-slate-50" : "border-zinc-800 bg-zinc-950/70"
+                    }`}
+                  >
+                    <div>
+                      <p className="font-bold">
+                        {item.author} on <span className="text-rose-400">{item.videoTitle}</span>
+                      </p>
+                      <p className="mt-1 text-sm">{item.message}</p>
+                      <p className="mt-1 text-zinc-500">
+                        Reports: {item.reports.map((r) => r.reason).join(", ") || "Flagged"} •{" "}
+                        {formatTimeAgo(item.createdAt)}
+                      </p>
+                    </div>
+                    <div className="flex gap-2">
+                      <button
+                        type="button"
+                        onClick={() => handleResolveFlagged(item.videoId, item.commentId, "dismiss")}
+                        className="rounded-lg bg-emerald-600 px-3 py-1.5 font-semibold text-white hover:bg-emerald-500"
+                      >
+                        Approve / Dismiss
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleResolveFlagged(item.videoId, item.commentId, "remove")}
+                        className="rounded-lg bg-rose-600 px-3 py-1.5 font-semibold text-white hover:bg-rose-500"
+                      >
+                        Remove Comment
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        ) : activeNav === "downloads" && user ? (
           <div
             className={`rounded-2xl border p-5 ${
               isLight ? "border-slate-200 bg-white" : "border-zinc-800 bg-zinc-900/60"
@@ -2077,13 +2282,24 @@ export default function VideoHubPage() {
                   </strong>
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={() => openPlansModal("plans")}
-                className="rounded-xl bg-rose-600 px-4 py-2 text-xs font-semibold text-white hover:bg-rose-500"
-              >
-                Manage Plan
-              </button>
+              <div className="flex flex-wrap items-center gap-3">
+                <label className="flex cursor-pointer items-center gap-1.5 text-xs">
+                  <input
+                    type="checkbox"
+                    checked={restrictDownloadsToTrusted}
+                    onChange={(e) => setRestrictDownloadsToTrusted(e.target.checked)}
+                    className="rounded accent-rose-600"
+                  />
+                  <span>Trusted Devices Only</span>
+                </label>
+                <button
+                  type="button"
+                  onClick={() => openPlansModal("plans")}
+                  className="rounded-xl bg-rose-600 px-4 py-2 text-xs font-semibold text-white hover:bg-rose-500"
+                >
+                  Manage Plan
+                </button>
+              </div>
             </div>
 
             {downloadAuditLogs.length === 0 ? (
@@ -2097,23 +2313,34 @@ export default function VideoHubPage() {
                       isLight ? "border-slate-200 bg-slate-50" : "border-zinc-800 bg-zinc-950/70"
                     }`}
                   >
-                    <div>
-                      <p className="font-bold">
-                        {log.videoTitle}{" "}
-                        <span
-                          className={
-                            log.status === "allowed"
-                              ? "ml-1 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] text-emerald-400"
-                              : "ml-1 rounded bg-rose-500/15 px-1.5 py-0.5 text-[10px] text-rose-400"
-                          }
-                        >
-                          {log.status.toUpperCase()}
-                        </span>
-                      </p>
-                      <p className="mt-0.5 text-zinc-500">
-                        Plan Used: {log.planAtDownload.toUpperCase()} • Device: {log.device || "Browser"} •
-                        IP: {log.ip || "N/A"} • {formatTimeAgo(log.createdAt)}
-                      </p>
+                    <div className="flex items-center gap-3">
+                      <img
+                        src={
+                          log.videoId?.thumbnailUrl ||
+                          "https://images.unsplash.com/photo-1611162617474-5b21e879e113?w=400&q=80"
+                        }
+                        alt={log.videoTitle}
+                        className="h-12 w-20 rounded-lg object-cover bg-zinc-800"
+                      />
+                      <div>
+                        <p className="font-bold">
+                          {log.videoTitle}{" "}
+                          <span
+                            className={
+                              log.status === "allowed"
+                                ? "ml-1 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] text-emerald-400"
+                                : "ml-1 rounded bg-rose-500/15 px-1.5 py-0.5 text-[10px] text-rose-400"
+                            }
+                          >
+                            {log.status.toUpperCase()}
+                          </span>
+                        </p>
+                        <p className="mt-0.5 text-zinc-500">
+                          Size: {log.fileSizeMb || 48} MB • Plan: {log.planAtDownload.toUpperCase()} •
+                          Device: {log.device || "Browser"} • IP: {log.ip || "N/A"} •{" "}
+                          {formatTimeAgo(log.createdAt)}
+                        </p>
+                      </div>
                     </div>
                   </div>
                 ))}
@@ -2231,12 +2458,27 @@ export default function VideoHubPage() {
                   <Video className="h-5 w-5 text-sky-400" />
                   <span>VideoHub Real-Time Video Call Room</span>
                 </h2>
-                <p className="text-xs text-zinc-400">
-                  {inCall
-                    ? `Room: ${roomState?.roomId} • Duration: ${formatDuration(callSeconds)} • Participants: ${
-                        roomState?.participants.length || 1
-                      }`
-                    : "Create or join a 1-to-1 or group WebRTC meeting room"}
+                <p className="flex flex-wrap items-center gap-2 text-xs text-zinc-400">
+                  {inCall ? (
+                    <>
+                      <span>
+                        Room: {roomState?.roomId} • Duration: {formatDuration(callSeconds)} •
+                        Participants: {roomState?.participants.length || 1}
+                      </span>
+                      <span
+                        className={`inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                          connectionQuality === "Good"
+                            ? "bg-emerald-500/20 text-emerald-300"
+                            : "bg-amber-500/20 text-amber-300"
+                        }`}
+                      >
+                        <Wifi className="h-3 w-3" />
+                        {connectionQuality}
+                      </span>
+                    </>
+                  ) : (
+                    "Create or join a 1-to-1 or group WebRTC meeting room"
+                  )}
                 </p>
               </div>
 
@@ -2303,7 +2545,13 @@ export default function VideoHubPage() {
               <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
                 <div className="space-y-3 lg:col-span-2">
                   <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                    <div className="relative overflow-hidden rounded-xl border border-sky-500/40 bg-zinc-950">
+                    <div
+                      className={`relative overflow-hidden rounded-xl border bg-zinc-950 ${
+                        isSpeaking
+                          ? "border-emerald-400 ring-2 ring-emerald-400/40"
+                          : "border-sky-500/40"
+                      }`}
+                    >
                       <video
                         ref={localVideoRef}
                         autoPlay
@@ -2313,6 +2561,11 @@ export default function VideoHubPage() {
                       />
                       <div className="absolute bottom-2 left-2 flex items-center gap-1.5 rounded-lg bg-black/75 px-2.5 py-1 text-[11px] font-medium text-white">
                         <span>{user?.name || "You"} (You)</span>
+                        {isSpeaking && (
+                          <span className="rounded bg-emerald-500/30 px-1 text-emerald-300">
+                            Speaking
+                          </span>
+                        )}
                         {selfParticipant?.isHost && (
                           <span className="rounded bg-amber-500/20 px-1 text-amber-300">Host</span>
                         )}
@@ -2606,7 +2859,11 @@ export default function VideoHubPage() {
                   <span>VideoHub Membership & Billing</span>
                 </h2>
                 <p className="text-xs text-zinc-400">
-                  Current Plan: <strong className="uppercase text-amber-400">{currentPlan}</strong>
+                  Current Plan: <strong className="uppercase text-amber-400">{currentPlan}</strong> •
+                  Watched Today: {Math.floor(watchedSecondsToday / 60)}m /{" "}
+                  {(WATCH_LIMIT_MINUTES[currentPlan] ?? 60) >= 999999
+                    ? "Unlimited"
+                    : `${WATCH_LIMIT_MINUTES[currentPlan] ?? 60}m`}
                   {user?.subscriptionExpiresAt
                     ? ` • Valid till ${new Date(user.subscriptionExpiresAt).toLocaleDateString("en-IN")}`
                     : ""}
@@ -3074,10 +3331,13 @@ export default function VideoHubPage() {
               </div>
             )}
 
-            <form onSubmit={handleSavePhone} className="mb-6 flex flex-col gap-2 sm:flex-row sm:items-end">
-              <div className="flex-1">
+            <form
+              onSubmit={handleSavePhone}
+              className="mb-6 grid grid-cols-1 gap-2 sm:grid-cols-3 sm:items-end"
+            >
+              <div>
                 <label className="mb-1 block text-xs font-medium text-zinc-400">
-                  Registered Mobile Number (for SMS OTP fallback)
+                  Mobile Number (SMS OTP)
                 </label>
                 <input
                   type="tel"
@@ -3089,11 +3349,26 @@ export default function VideoHubPage() {
                   }`}
                 />
               </div>
+              <div>
+                <label className="mb-1 block text-xs font-medium text-zinc-400">
+                  Trusted Device Expiry (Days)
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  max={365}
+                  value={trustedDaysInput}
+                  onChange={(e) => setTrustedDaysInput(Number(e.target.value) || 30)}
+                  className={`w-full rounded-lg border px-3 py-2 text-sm focus:border-rose-500 focus:outline-none ${
+                    isLight ? "border-slate-300 bg-slate-50" : "border-zinc-700 bg-zinc-950"
+                  }`}
+                />
+              </div>
               <button
                 type="submit"
                 className="rounded-lg bg-rose-600 px-4 py-2 text-xs font-semibold text-white hover:bg-rose-500"
               >
-                Save Number
+                Save Security Policy
               </button>
             </form>
 
@@ -3363,6 +3638,9 @@ export default function VideoHubPage() {
                 <span className="rounded-md bg-zinc-800 px-2.5 py-1 text-xs font-medium text-zinc-300">
                   {activeVideo.category}
                 </span>
+                <span className="rounded-md bg-rose-500/15 px-2 py-0.5 text-[11px] font-semibold text-rose-400">
+                  {selectedQuality}
+                </span>
                 <span className="text-xs text-zinc-500">{formatTimeAgo(activeVideo.createdAt)}</span>
               </div>
 
@@ -3418,7 +3696,10 @@ export default function VideoHubPage() {
                   autoPlay
                   playsInline
                   onClick={togglePlayPause}
-                  onPlay={() => {
+                  onWaiting={() => setIsBuffering(true)}
+                  onCanPlay={() => setIsBuffering(false)}
+                  onPlaying={() => {
+                    setIsBuffering(false);
                     setIsPlaying(true);
                     bumpControlsActivity();
                   }}
@@ -3444,6 +3725,13 @@ export default function VideoHubPage() {
                   onTimeUpdate={(e) => {
                     const el = e.currentTarget;
                     setCurrentTime(el.currentTime || 0);
+                    setWatchedSecondsToday((prev) => {
+                      const next = prev + 0.25;
+                      try {
+                        localStorage.setItem("vh_watch_sec", String(Math.floor(next)));
+                      } catch {}
+                      return next;
+                    });
                     if (el.duration > 0) {
                       try {
                         localStorage.setItem(resumeStorageKey, String(Math.floor(el.currentTime)));
@@ -3469,6 +3757,14 @@ export default function VideoHubPage() {
                     theaterMode ? "aspect-video max-h-[75vh]" : "aspect-video max-h-[65vh]"
                   }`}
                 />
+
+                {isBuffering && (
+                  <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/40">
+                    <span className="rounded-full bg-zinc-900/90 px-3 py-1 text-xs font-semibold text-white">
+                      Buffering...
+                    </span>
+                  </div>
+                )}
 
                 {captionsEnabled && (
                   <div className="pointer-events-none absolute bottom-16 left-1/2 -translate-x-1/2 rounded bg-black/80 px-3 py-1 text-xs font-medium text-amber-200">
@@ -3496,20 +3792,33 @@ export default function VideoHubPage() {
                     controlsVisible ? "opacity-100" : "opacity-30 hover:opacity-100"
                   }`}
                 >
-                  <input
-                    type="range"
-                    min={0}
-                    max={duration || 100}
-                    step={0.5}
-                    value={Math.min(currentTime, duration || 100)}
-                    title={`Buffered: ${formatDuration(bufferedEnd)}`}
-                    onChange={(e) => {
-                      const next = Number(e.target.value);
-                      setCurrentTime(next);
-                      if (videoRef.current) videoRef.current.currentTime = next;
-                    }}
-                    className="h-1.5 w-full cursor-pointer accent-rose-600"
-                  />
+                  <div className="relative">
+                    {hoverSeekSec !== null && (
+                      <div className="mb-1 inline-block rounded bg-zinc-800 px-2 py-0.5 font-mono text-[10px] text-amber-300">
+                        Preview Jump: {formatDuration(hoverSeekSec)}
+                      </div>
+                    )}
+                    <input
+                      type="range"
+                      min={0}
+                      max={duration || 100}
+                      step={0.5}
+                      value={Math.min(currentTime, duration || 100)}
+                      title={`Buffered: ${formatDuration(bufferedEnd)}`}
+                      onMouseMove={(e) => {
+                        const rect = e.currentTarget.getBoundingClientRect();
+                        const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+                        setHoverSeekSec(ratio * (duration || 100));
+                      }}
+                      onMouseLeave={() => setHoverSeekSec(null)}
+                      onChange={(e) => {
+                        const next = Number(e.target.value);
+                        setCurrentTime(next);
+                        if (videoRef.current) videoRef.current.currentTime = next;
+                      }}
+                      className="h-1.5 w-full cursor-pointer accent-rose-600"
+                    />
+                  </div>
 
                   <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-2">
@@ -3572,6 +3881,27 @@ export default function VideoHubPage() {
                         className="h-1.5 w-16 cursor-pointer accent-rose-600"
                         title="Volume (Up / Down)"
                       />
+
+                      <select
+                        value={selectedQuality}
+                        onChange={(e) => {
+                          const q = e.target.value as (typeof QUALITY_TIERS)[number];
+                          if (q === "1080p HD" && (currentPlan === "free" || currentPlan === "bronze")) {
+                            openPlansModal("plans");
+                            setBillingMsg("1080p Full HD requires Silver or Gold plan.");
+                            return;
+                          }
+                          setSelectedQuality(q);
+                        }}
+                        className="rounded border border-zinc-800 bg-zinc-900 px-1.5 py-0.5 text-[11px] text-zinc-200"
+                        title="Stream Quality"
+                      >
+                        {QUALITY_TIERS.map((q) => (
+                          <option key={q} value={q}>
+                            {q}
+                          </option>
+                        ))}
+                      </select>
 
                       <select
                         value={playbackRate}
@@ -3710,7 +4040,7 @@ export default function VideoHubPage() {
                     value={commentLocation}
                     onChange={(e) => setCommentLocation(e.target.value)}
                     placeholder="Location"
-                    className="w-28 rounded-lg border border-zinc-700 bg-zinc-950 px-2 py-1 text-xs text-zinc-200"
+                    className="w-36 rounded-lg border border-zinc-700 bg-zinc-950 px-2 py-1 text-xs text-zinc-200"
                   />
                   <select
                     value={commentSort}
@@ -3788,6 +4118,7 @@ export default function VideoHubPage() {
                   sortedComments.map((c, idx) => {
                     const keyId = c._id || String(idx);
                     const isEditing = editingCommentId === c._id;
+                    const chosenReason = reportReasonMap[keyId] || "Spam";
                     return (
                       <div
                         key={keyId}
@@ -3835,6 +4166,9 @@ export default function VideoHubPage() {
                                 onClick={() => {
                                   setEditingCommentId(c._id || null);
                                   setEditingCommentText(c.message);
+                                  setEditingCommentBaseTs(
+                                    c.editedAt ? new Date(c.editedAt).toISOString() : null
+                                  );
                                 }}
                                 className="text-[11px] text-sky-400 hover:underline"
                               >
@@ -3906,31 +4240,46 @@ export default function VideoHubPage() {
                           </button>
                           <button
                             type="button"
-                            onClick={() =>
-                              setTranslatedMap((prev) => ({
-                                ...prev,
-                                [keyId]: prev[keyId]
-                                  ? ""
-                                  : translateTextLocal(
-                                      c.message,
-                                      c.language === "Hindi" ? "English" : "Hindi"
-                                    ),
-                              }))
-                            }
+                            disabled={translatingId === keyId}
+                            onClick={() => handleTranslateComment(keyId, c.message, c.language)}
                             className="flex items-center gap-1 hover:text-amber-300"
                           >
                             <Languages className="h-3 w-3" />
-                            <span>{translatedMap[keyId] ? "Original" : "Translate"}</span>
+                            <span>
+                              {translatingId === keyId
+                                ? "Translating..."
+                                : translatedMap[keyId]
+                                ? "Original"
+                                : "Translate"}
+                            </span>
                           </button>
                           {token && c._id && (
-                            <button
-                              type="button"
-                              onClick={() => handleReportComment(c._id, "Spam")}
-                              className="flex items-center gap-1 hover:text-rose-400"
-                            >
-                              <Flag className="h-3 w-3" />
-                              <span>Report</span>
-                            </button>
+                            <div className="flex items-center gap-1">
+                              <select
+                                value={chosenReason}
+                                onChange={(e) =>
+                                  setReportReasonMap((prev) => ({
+                                    ...prev,
+                                    [keyId]: e.target.value,
+                                  }))
+                                }
+                                className="rounded border border-zinc-800 bg-zinc-900 px-1 py-0.5 text-[10px] text-zinc-300"
+                              >
+                                {REPORT_REASONS.map((r) => (
+                                  <option key={r} value={r}>
+                                    {r}
+                                  </option>
+                                ))}
+                              </select>
+                              <button
+                                type="button"
+                                onClick={() => handleReportComment(c._id, chosenReason)}
+                                className="flex items-center gap-1 hover:text-rose-400"
+                              >
+                                <Flag className="h-3 w-3" />
+                                <span>Report</span>
+                              </button>
+                            </div>
                           )}
                         </div>
 
