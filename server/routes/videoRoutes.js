@@ -48,7 +48,6 @@ function moderateCommentText(text, userKey) {
     return { blocked: true, message: "Spam filter blocked multiple links in a comment." };
   }
 
-  // Repeated symbol or emoji flood check (8+ identical non-alphanumeric chars)
   if (/([^\w\s])\1{7,}/u.test(text)) {
     return { blocked: true, message: "Blocked repeated character/emoji flooding." };
   }
@@ -82,9 +81,9 @@ router.get("/", async (req, res) => {
     if (owner) query.owner = owner;
     if (search && search.trim() !== "") {
       query.$or = [
-        { title: { $regex: search.trim(),$options: "i" } },
-        { channelName: { $regex: search.trim(),$options: "i" } },
-        { description: { $regex: search.trim(),$options: "i" } },
+        { title: { $regex: search.trim(), $options: "i" } },
+        { channelName: { $regex: search.trim(), $options: "i" } },
+        { description: { $regex: search.trim(), $options: "i" } },
       ];
     }
 
@@ -235,9 +234,12 @@ router.post("/:id/comments", authRequired, async (req, res) => {
       location: (location && String(location).trim()) || "India (IST)",
       language: detectedLang,
       message: trimmedMsg,
+      editHistory: [trimmedMsg],
       likes: [],
       dislikes: [],
       replies: [],
+      reports: [],
+      flagged: false,
     });
 
     await video.save();
@@ -247,10 +249,9 @@ router.post("/:id/comments", authRequired, async (req, res) => {
   }
 });
 
-// Like / Dislike a comment
 router.post("/:id/comments/:commentId/react", authRequired, async (req, res) => {
   try {
-    const { reaction } = req.body; // "like" | "dislike"
+    const { reaction } = req.body;
     const video = await Video.findById(req.params.id);
     if (!video) return res.status(404).json({ message: "Video not found" });
 
@@ -271,7 +272,6 @@ router.post("/:id/comments/:commentId/react", authRequired, async (req, res) => 
   }
 });
 
-// Reply to a comment
 router.post("/:id/comments/:commentId/replies", authRequired, async (req, res) => {
   try {
     const { message, location } = req.body;
@@ -299,7 +299,6 @@ router.post("/:id/comments/:commentId/replies", authRequired, async (req, res) =
   }
 });
 
-// Edit comment within 15 minutes
 router.put("/:id/comments/:commentId", authRequired, async (req, res) => {
   try {
     const { message } = req.body;
@@ -320,7 +319,9 @@ router.put("/:id/comments/:commentId", authRequired, async (req, res) => {
       return res.status(400).json({ message: "Edit window (15 minutes) has expired" });
     }
 
-    comment.message = message.trim();
+    const nextMsg = message.trim();
+    comment.editHistory = [...(comment.editHistory || []), nextMsg];
+    comment.message = nextMsg;
     comment.editedAt = new Date();
     await video.save();
     res.json(video);
@@ -329,12 +330,11 @@ router.put("/:id/comments/:commentId", authRequired, async (req, res) => {
   }
 });
 
-// Report inappropriate comment (flags for review, does not auto-delete on dislikes)
 router.post("/:id/comments/:commentId/report", authRequired, async (req, res) => {
   try {
     const { reason } = req.body;
     const validReasons = ["Spam", "Harassment", "Offensive"];
-    const finalReason = validReasons.includes(reason) ? reason : "Offensive";
+    const finalReason = validReasons.includes(reason) ? reason : "Spam";
 
     const video = await Video.findById(req.params.id);
     if (!video) return res.status(404).json({ message: "Video not found" });
@@ -353,7 +353,7 @@ router.post("/:id/comments/:commentId/report", authRequired, async (req, res) =>
     });
     comment.flagged = true;
     await video.save();
-    res.json({ message: "Comment flagged for moderation review.", video });
+    res.json({ message: `Comment flagged (${finalReason}) for review.`, video });
   } catch {
     res.status(400).json({ message: "Failed to report comment" });
   }
@@ -373,7 +373,6 @@ router.delete("/:id/comments/:commentId", authRequired, async (req, res) => {
       return res.status(403).json({ message: "Not authorized to remove this comment" });
     }
 
-    // Preserve replies if parent comment has replies
     if (comment.replies && comment.replies.length > 0) {
       comment.message = "[Comment removed by user]";
       comment.editedAt = new Date();

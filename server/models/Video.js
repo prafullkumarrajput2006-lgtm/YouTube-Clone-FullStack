@@ -12,6 +12,15 @@ const replySchema = new mongoose.Schema(
   { _id: true }
 );
 
+const reportSchema = new mongoose.Schema(
+  {
+    reportedBy: { type: String, required: true },
+    reason: { type: String, enum: ["Spam", "Harassment", "Offensive"], default: "Spam" },
+    createdAt: { type: Date, default: Date.now },
+  },
+  { _id: true }
+);
+
 const commentSchema = new mongoose.Schema(
   {
     userId: { type: String, default: "" },
@@ -20,19 +29,11 @@ const commentSchema = new mongoose.Schema(
     location: { type: String, default: "India (IST)" },
     language: { type: String, default: "English" },
     message: { type: String, required: true, trim: true },
+    editHistory: { type: [String], default: [] },
     likes: { type: [String], default: [] },
     dislikes: { type: [String], default: [] },
     replies: { type: [replySchema], default: [] },
-    reports: {
-      type: [
-        {
-          reportedBy: String,
-          reason: String,
-          createdAt: { type: Date, default: Date.now },
-        },
-      ],
-      default: [],
-    },
+    reports: { type: [reportSchema], default: [] },
     flagged: { type: Boolean, default: false },
     editedAt: { type: Date, default: null },
     createdAt: { type: Date, default: Date.now },
