@@ -55,7 +55,6 @@ async function resolveEffectivePlan(user) {
   };
 }
 
-// Get current daily download quota
 router.get("/quota", authRequired, async (req, res) => {
   try {
     const user = await User.findById(req.user.id);
@@ -70,7 +69,7 @@ router.get("/quota", authRequired, async (req, res) => {
     });
 
     const isUnlimited = dailyLimit >= 999999;
-    const remaining = isUnlimited ? 999999 : Math.max(0, dailyLimit - usedToday);
+    const remaining = isUnlimited ? "Unlimited" : Math.max(0, dailyLimit - usedToday);
 
     res.json({
       plan,
@@ -84,7 +83,6 @@ router.get("/quota", authRequired, async (req, res) => {
   }
 });
 
-// Request controlled video download
 router.post("/:videoId", authRequired, async (req, res) => {
   try {
     const user = await User.findById(req.user.id);
@@ -105,6 +103,31 @@ router.post("/:videoId", authRequired, async (req, res) => {
     const { label: device } = parseDeviceInfo(req);
     const isUnlimited = dailyLimit >= 999999;
 
+    // Prevent duplicate download of same video within 2 minutes from double-counting
+    const recentSame = await DownloadAudit.findOne({
+      userId: user._id,
+      videoId: video._id,
+      status: "allowed",
+      createdAt: { $gte: new Date(Date.now() - 2 * 60 * 1000) },
+    }).sort({ createdAt: -1 });
+
+    if (recentSame) {
+      const remaining = isUnlimited ? "Unlimited" : Math.max(0, dailyLimit - usedToday);
+      return res.json({
+        allowed: true,
+        duplicateWindow: true,
+        downloadUrl: video.videoUrl,
+        videoTitle: video.title,
+        quota: {
+          plan,
+          dailyLimit: isUnlimited ? "Unlimited" : dailyLimit,
+          usedToday,
+          remaining,
+        },
+        message: "Duplicate download within 2 minutes re-used existing quota slot.",
+      });
+    }
+
     if (!isUnlimited && usedToday >= dailyLimit) {
       await DownloadAudit.create({
         userId: user._id,
@@ -123,7 +146,7 @@ router.post("/:videoId", authRequired, async (req, res) => {
         dailyLimit,
         usedToday,
         remaining: 0,
-        message: `Daily download limit (${dailyLimit}/day) reached for ${plan.toUpperCase()} plan. Upgrade to unlock more downloads.`,
+        message: `Daily download limit (${dailyLimit}/day) reached for ${plan.toUpperCase()} plan.`,
       });
     }
 
@@ -145,6 +168,7 @@ router.post("/:videoId", authRequired, async (req, res) => {
       allowed: true,
       downloadUrl: video.videoUrl,
       videoTitle: video.title,
+      fileSizeMb: video.fileSizeMb || 48,
       auditId: audit._id,
       quota: {
         plan,
@@ -158,12 +182,11 @@ router.post("/:videoId", authRequired, async (req, res) => {
   }
 });
 
-// Download audit history
 router.get("/history", authRequired, async (req, res) => {
   try {
     const logs = await DownloadAudit.find({ userId: req.user.id })
       .sort({ createdAt: -1 })
-      .limit(25);
+      .limit(30);
     res.json({ logs });
   } catch (err) {
     res.status(500).json({ message: "Failed to load download history", error: err.message });
