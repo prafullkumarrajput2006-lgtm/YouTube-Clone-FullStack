@@ -3,6 +3,57 @@ const router = express.Router();
 const Video = require("../models/Video");
 const { authRequired } = require("../middleware/auth");
 
+const BLOCKED_TERMS = [
+  "idiot",
+  "stupid",
+  "dumb",
+  "scam",
+  "spam",
+  "fake link",
+  "free money",
+  "click here to win",
+  "chutiya",
+  "bakwas",
+  "gaali",
+];
+
+function detectCommentLanguage(text, requestedLang) {
+  const allowed = ["Auto", "English", "Hindi", "Hinglish"];
+  if (requestedLang && allowed.includes(requestedLang) && requestedLang !== "Auto") {
+    return requestedLang;
+  }
+  const hasDevanagari = /[\u0900-\u097F]/.test(text);
+  const hasLatin = /[A-Za-z]/.test(text);
+  const hinglishTokens =
+    /\b(hai|hain|tha|thi|kya|kyun|kaise|acha|accha|bahut|bohot|bhai|yaar|video|mast|badhiya|nahi|mat|karo|karna)\b/i;
+
+  if (hasDevanagari && hasLatin) return "Multilingual";
+  if (hasDevanagari) return "Hindi";
+  if (hasLatin && hinglishTokens.test(text)) return "Hinglish";
+  return "English";
+}
+
+function moderateCommentText(text) {
+  const lower = text.toLowerCase();
+  for (const term of BLOCKED_TERMS) {
+    if (lower.includes(term)) {
+      return {
+        flagged: true,
+        reason: `Comment blocked by moderation filter (restricted keyword: "${term}").`,
+      };
+    }
+  }
+  // Excessive link/spam repetition check
+  const urlMatches = text.match(/https?:\/\/\S+/gi) || [];
+  if (urlMatches.length >= 2) {
+    return {
+      flagged: true,
+      reason: "Comment blocked by spam filter (multiple external links are not allowed).",
+    };
+  }
+  return { flagged: false, reason: "" };
+}
+
 // Get all videos (search, category, sort, owner filter)
 router.get("/", async (req, res) => {
   try {
@@ -19,9 +70,9 @@ router.get("/", async (req, res) => {
 
     if (search && search.trim() !== "") {
       query.$or = [
-        { title: { $regex: search.trim(), $options: "i" } },
-        { channelName: { $regex: search.trim(), $options: "i" } },
-        { description: { $regex: search.trim(), $options: "i" } },
+        { title: { $regex: search.trim(),$options: "i" } },
+        { channelName: { $regex: search.trim(),$options: "i" } },
+        { description: { $regex: search.trim(),$options: "i" } },
       ];
     }
 
@@ -33,6 +84,21 @@ router.get("/", async (req, res) => {
     res.json(videos);
   } catch (err) {
     res.status(500).json({ message: "Failed to fetch videos", error: err.message });
+  }
+});
+
+// Get single video & increment views
+router.get("/:id", async (req, res) => {
+  try {
+    const video = await Video.findByIdAndUpdate(
+      req.params.id,
+      { $inc: { views: 1 } },
+      { new: true }
+    );
+    if (!video) return res.status(404).json({ message: "Video not found" });
+    res.json(video);
+  } catch (err) {
+    res.status(400).json({ message: "Invalid video ID" });
   }
 });
 
@@ -137,25 +203,57 @@ router.patch("/:id/like", authRequired, async (req, res) => {
   }
 });
 
-// Add a comment (Protected)
+// Add a moderated multilingual comment (Protected)
 router.post("/:id/comments", authRequired, async (req, res) => {
   try {
-    const { message } = req.body;
+    const { message, language } = req.body;
     if (!message || !message.trim()) {
       return res.status(400).json({ message: "Comment message is required" });
     }
+
+    const trimmedMsg = message.trim();
+    const modCheck = moderateCommentText(trimmedMsg);
+    if (modCheck.flagged) {
+      return res.status(400).json({ message: modCheck.reason, moderated: true });
+    }
+
+    const detectedLang = detectCommentLanguage(trimmedMsg, language);
     const video = await Video.findById(req.params.id);
     if (!video) return res.status(404).json({ message: "Video not found" });
 
+    const formattedMessage = `[${detectedLang}] ${trimmedMsg}`;
     video.comments.unshift({
       userId: req.user.id,
       author: req.user.name,
-      message: message.trim(),
+      message: formattedMessage,
     });
     await video.save();
     res.status(201).json(video);
   } catch (err) {
     res.status(400).json({ message: "Error posting comment" });
+  }
+});
+
+// Delete a comment (Comment author or video owner)
+router.delete("/:id/comments/:commentId", authRequired, async (req, res) => {
+  try {
+    const video = await Video.findById(req.params.id);
+    if (!video) return res.status(404).json({ message: "Video not found" });
+
+    const comment = video.comments.id(req.params.commentId);
+    if (!comment) return res.status(404).json({ message: "Comment not found" });
+
+    const isCommentAuthor = comment.userId && comment.userId.toString() === req.user.id;
+    const isVideoOwner = video.owner && video.owner.toString() === req.user.id;
+    if (!isCommentAuthor && !isVideoOwner) {
+      return res.status(403).json({ message: "Not authorized to remove this comment" });
+    }
+
+    comment.deleteOne();
+    await video.save();
+    res.json(video);
+  } catch (err) {
+    res.status(400).json({ message: "Error removing comment" });
   }
 });
 
