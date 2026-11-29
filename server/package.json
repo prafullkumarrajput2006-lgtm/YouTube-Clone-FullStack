@@ -19,7 +19,8 @@
         "jsonwebtoken": "^9.0.3",
         "mongoose": "^9.13.1",
         "nodemailer": "^10.6.1",
-        "razorpay": "^2.9.8"
+        "razorpay": "^2.9.8",
+        "socket.io": "^4.8.4"
     },
     "devDependencies": {
         "nodemon": "^3.1.14"

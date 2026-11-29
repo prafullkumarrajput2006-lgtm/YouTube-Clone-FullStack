@@ -1,6 +1,7 @@
 ﻿"use client";
 
 import React, { useEffect, useState, useCallback, useRef } from "react";
+import { io, Socket } from "socket.io-client";
 import {
   Sun,
   Moon,
@@ -21,6 +22,21 @@ import {
   PictureInPicture2,
   RotateCcw,
   RotateCw,
+  Video,
+  VideoOff,
+  Mic,
+  MicOff,
+  ScreenShare,
+  PhoneOff,
+  Hand,
+  Lock,
+  Unlock,
+  UserMinus,
+  SwitchCamera,
+  Disc,
+  Send,
+  Copy,
+  Users,
 } from "lucide-react";
 
 interface UserProfile {
@@ -119,6 +135,37 @@ interface DownloadAuditEntry {
   createdAt?: string;
 }
 
+interface CallParticipant {
+  socketId: string;
+  name: string;
+  isHost: boolean;
+  isCoHost: boolean;
+  audioEnabled: boolean;
+  videoEnabled: boolean;
+  handRaised: boolean;
+  screenSharing: boolean;
+}
+
+interface CallRoomState {
+  roomId: string;
+  hostSocketId: string;
+  locked: boolean;
+  permissions: {
+    allowScreenShare: boolean;
+    allowChat: boolean;
+  };
+  participants: CallParticipant[];
+}
+
+interface CallChatMessage {
+  id: string;
+  senderName: string;
+  senderSocketId: string;
+  message: string;
+  fileMeta?: { name: string; sizeKb: number; dataUrl?: string } | null;
+  timestamp: string;
+}
+
 declare global {
   interface Window {
     Razorpay?: new (options: Record<string, unknown>) => {
@@ -130,7 +177,12 @@ declare global {
 const CATEGORIES = ["All", "Tech", "Education", "Gaming", "Music", "Vlogs", "General"];
 const PLAYBACK_RATES = [0.75, 1, 1.25, 1.5, 2];
 const COMMENT_LANGUAGES = ["Auto", "English", "Hindi", "Hinglish"] as const;
+const CALL_EMOJIS = ["👍", "👏", "❤️", "😂", "🔥", "✋"];
 const API_BASE = process.env.NEXT_PUBLIC_API_URL || "http://localhost:5000";
+
+const RTC_CONFIG: RTCConfiguration = {
+  iceServers: [{ urls: "stun:stun.l.google.com:19302" }],
+};
 
 const FALLBACK_PLANS: SubscriptionPlanMeta[] = [
   {
@@ -258,6 +310,38 @@ async function ensureRazorpayScript(): Promise<boolean> {
   });
 }
 
+function RemotePeerTile({
+  peerId,
+  name,
+  stream,
+  meta,
+}: {
+  peerId: string;
+  name: string;
+  stream?: MediaStream;
+  meta?: CallParticipant;
+}) {
+  const ref = useRef<HTMLVideoElement | null>(null);
+  useEffect(() => {
+    if (ref.current && stream) {
+      ref.current.srcObject = stream;
+    }
+  }, [stream, peerId]);
+
+  return (
+    <div className="relative overflow-hidden rounded-xl border border-zinc-800 bg-zinc-950">
+      <video ref={ref} autoPlay playsInline className="aspect-video w-full object-cover bg-black" />
+      <div className="absolute bottom-2 left-2 flex flex-wrap items-center gap-1.5 rounded-lg bg-black/75 px-2.5 py-1 text-[11px] font-medium text-white">
+        <span>{name}</span>
+        {meta?.isHost && <span className="rounded bg-amber-500/20 px-1 text-amber-300">Host</span>}
+        {meta?.isCoHost && <span className="rounded bg-sky-500/20 px-1 text-sky-300">Co-Host</span>}
+        {meta?.handRaised && <span>✋</span>}
+        {meta && !meta.audioEnabled && <span className="text-rose-400">Muted</span>}
+      </div>
+    </div>
+  );
+}
+
 export default function VideoHubPage() {
   const [user, setUser] = useState<UserProfile | null>(null);
   const [token, setToken] = useState<string>("");
@@ -346,6 +430,33 @@ export default function VideoHubPage() {
   const [isMuted, setIsMuted] = useState<boolean>(false);
   const [playbackRate, setPlaybackRate] = useState<number>(1);
 
+  // Task 6: Real-Time Video Call Room states
+  const [isCallOpen, setIsCallOpen] = useState<boolean>(false);
+  const [roomInput, setRoomInput] = useState<string>("videohub-room-101");
+  const [inCall, setInCall] = useState<boolean>(false);
+  const [callError, setCallError] = useState<string>("");
+  const [roomState, setRoomState] = useState<CallRoomState | null>(null);
+  const [selfSocketId, setSelfSocketId] = useState<string>("");
+  const [audioEnabled, setAudioEnabled] = useState<boolean>(true);
+  const [videoEnabled, setVideoEnabled] = useState<boolean>(true);
+  const [cameraFacing, setCameraFacing] = useState<"user" | "environment">("user");
+  const [screenSharing, setScreenSharing] = useState<boolean>(false);
+  const [handRaised, setHandRaised] = useState<boolean>(false);
+  const [callSeconds, setCallSeconds] = useState<number>(0);
+  const [remoteStreams, setRemoteStreams] = useState<Record<string, MediaStream>>({});
+  const [callChatList, setCallChatList] = useState<CallChatMessage[]>([]);
+  const [callChatInput, setCallChatInput] = useState<string>("");
+  const [isRecording, setIsRecording] = useState<boolean>(false);
+  const [copiedLink, setCopiedLink] = useState<boolean>(false);
+
+  const localVideoRef = useRef<HTMLVideoElement | null>(null);
+  const localStreamRef = useRef<MediaStream | null>(null);
+  const screenStreamRef = useRef<MediaStream | null>(null);
+  const socketRef = useRef<Socket | null>(null);
+  const peerConnectionsRef = useRef<Record<string, RTCPeerConnection>>({});
+  const recorderRef = useRef<MediaRecorder | null>(null);
+  const recordedChunksRef = useRef<Blob[]>([]);
+
   const applyTheme = useCallback((pref: "auto" | "light" | "dark") => {
     const active = computeResolvedTheme(pref);
     setThemePref(pref);
@@ -382,6 +493,15 @@ export default function VideoHubPage() {
   }, []);
 
   useEffect(() => {
+    if (typeof window !== "undefined") {
+      const sp = new URLSearchParams(window.location.search);
+      const qRoom = sp.get("room");
+      if (qRoom) {
+        setRoomInput(qRoom);
+        setIsCallOpen(true);
+      }
+    }
+
     const savedPref =
       (localStorage.getItem("vh_theme_pref") as "auto" | "light" | "dark" | null) || "auto";
     applyTheme(savedPref);
@@ -443,6 +563,355 @@ export default function VideoHubPage() {
     }, 60000);
     return () => clearInterval(interval);
   }, [themePref, applyTheme]);
+
+  useEffect(() => {
+    if (!inCall) {
+      setCallSeconds(0);
+      return;
+    }
+    const timer = setInterval(() => setCallSeconds((s) => s + 1), 1000);
+    return () => clearInterval(timer);
+  }, [inCall]);
+
+  useEffect(() => {
+    if (localVideoRef.current && localStreamRef.current) {
+      localVideoRef.current.srcObject = localStreamRef.current;
+    }
+  }, [inCall, videoEnabled, screenSharing]);
+
+  const createPeerConnection = useCallback((peerSocketId: string, initiator: boolean) => {
+    if (peerConnectionsRef.current[peerSocketId]) {
+      return peerConnectionsRef.current[peerSocketId];
+    }
+    const pc = new RTCPeerConnection(RTC_CONFIG);
+    peerConnectionsRef.current[peerSocketId] = pc;
+
+    const activeStream = screenStreamRef.current || localStreamRef.current;
+    if (activeStream) {
+      activeStream.getTracks().forEach((track) => {
+        pc.addTrack(track, activeStream);
+      });
+    }
+
+    pc.onicecandidate = (ev) => {
+      if (ev.candidate && socketRef.current) {
+        socketRef.current.emit("call:signal", {
+          targetSocketId: peerSocketId,
+          signal: { type: "candidate", candidate: ev.candidate },
+        });
+      }
+    };
+
+    pc.ontrack = (ev) => {
+      const stream = ev.streams[0];
+      if (stream) {
+        setRemoteStreams((prev) => ({ ...prev, [peerSocketId]: stream }));
+      }
+    };
+
+    if (initiator) {
+      pc.createOffer()
+        .then((offer) => pc.setLocalDescription(offer))
+        .then(() => {
+          socketRef.current?.emit("call:signal", {
+            targetSocketId: peerSocketId,
+            signal: { type: "offer", sdp: pc.localDescription },
+          });
+        })
+        .catch(() => {});
+    }
+
+    return pc;
+  }, []);
+
+  const cleanupCall = useCallback(() => {
+    if (recorderRef.current && recorderRef.current.state !== "inactive") {
+      recorderRef.current.stop();
+    }
+    Object.values(peerConnectionsRef.current).forEach((pc) => pc.close());
+    peerConnectionsRef.current = {};
+    setRemoteStreams({});
+
+    localStreamRef.current?.getTracks().forEach((t) => t.stop());
+    localStreamRef.current = null;
+    screenStreamRef.current?.getTracks().forEach((t) => t.stop());
+    screenStreamRef.current = null;
+
+    if (socketRef.current) {
+      socketRef.current.emit("call:leave");
+      socketRef.current.disconnect();
+      socketRef.current = null;
+    }
+
+    setInCall(false);
+    setRoomState(null);
+    setSelfSocketId("");
+    setScreenSharing(false);
+    setHandRaised(false);
+    setIsRecording(false);
+  }, []);
+
+  useEffect(() => {
+    return () => cleanupCall();
+  }, [cleanupCall]);
+
+  const joinVideoCall = async (overrideRoomId?: string) => {
+    const targetRoom = String(overrideRoomId ?? roomInput).trim();
+    if (!targetRoom) {
+      setCallError("Enter a valid Room ID or Meeting Link.");
+      return;
+    }
+    setCallError("");
+    setCallChatList([]);
+
+    let mediaStream: MediaStream | null = null;
+    try {
+      mediaStream = await navigator.mediaDevices.getUserMedia({
+        audio: true,
+        video: { facingMode: cameraFacing },
+      });
+      localStreamRef.current = mediaStream;
+      setAudioEnabled(true);
+      setVideoEnabled(true);
+    } catch {
+      // Allow joining room even if mic/cam permission is denied
+      setAudioEnabled(false);
+      setVideoEnabled(false);
+    }
+
+    const sock = io(API_BASE, { transports: ["websocket", "polling"] });
+    socketRef.current = sock;
+
+    sock.on("call:joined", (data: {
+      selfSocketId: string;
+      existingPeers: CallParticipant[];
+      roomState: CallRoomState;
+    }) => {
+      setSelfSocketId(data.selfSocketId);
+      setRoomState(data.roomState);
+      setInCall(true);
+      data.existingPeers.forEach((peer) => {
+        createPeerConnection(peer.socketId, true);
+      });
+    });
+
+    sock.on("call:peer-joined", (data: { peer: CallParticipant; roomState: CallRoomState }) => {
+      setRoomState(data.roomState);
+      createPeerConnection(data.peer.socketId, false);
+    });
+
+    sock.on("call:signal", async ({ fromSocketId, signal }) => {
+      const pc = createPeerConnection(fromSocketId, false);
+      if (signal.type === "offer") {
+        await pc.setRemoteDescription(new RTCSessionDescription(signal.sdp));
+        const answer = await pc.createAnswer();
+        await pc.setLocalDescription(answer);
+        sock.emit("call:signal", {
+          targetSocketId: fromSocketId,
+          signal: { type: "answer", sdp: pc.localDescription },
+        });
+      } else if (signal.type === "answer") {
+        await pc.setRemoteDescription(new RTCSessionDescription(signal.sdp));
+      } else if (signal.type === "candidate" && signal.candidate) {
+        try {
+          await pc.addIceCandidate(new RTCIceCandidate(signal.candidate));
+        } catch {}
+      }
+    });
+
+    sock.on("call:peer-left", ({ socketId: leftId }: { socketId: string }) => {
+      if (peerConnectionsRef.current[leftId]) {
+        peerConnectionsRef.current[leftId].close();
+        delete peerConnectionsRef.current[leftId];
+      }
+      setRemoteStreams((prev) => {
+        const copy = { ...prev };
+        delete copy[leftId];
+        return copy;
+      });
+    });
+
+    sock.on("call:room-updated", (st: CallRoomState) => {
+      setRoomState(st);
+    });
+
+    sock.on("call:chat", (msg: CallChatMessage) => {
+      setCallChatList((prev) => [...prev, msg]);
+    });
+
+    sock.on("call:force-mute", () => {
+      localStreamRef.current?.getAudioTracks().forEach((t) => {
+        t.enabled = false;
+      });
+      setAudioEnabled(false);
+    });
+
+    sock.on("call:kicked", () => {
+      setCallError("You were removed from the meeting by the host.");
+      cleanupCall();
+    });
+
+    sock.on("call:error", ({ message }: { message: string }) => {
+      setCallError(message);
+    });
+
+    sock.emit("call:join", {
+      roomId: targetRoom,
+      userName: user?.name || user?.channelName || "Guest",
+      audioEnabled: Boolean(mediaStream),
+      videoEnabled: Boolean(mediaStream),
+    });
+  };
+
+  const toggleCallAudio = () => {
+    const next = !audioEnabled;
+    localStreamRef.current?.getAudioTracks().forEach((t) => {
+      t.enabled = next;
+    });
+    setAudioEnabled(next);
+    socketRef.current?.emit("call:media-state", { audioEnabled: next });
+  };
+
+  const toggleCallVideo = () => {
+    const next = !videoEnabled;
+    localStreamRef.current?.getVideoTracks().forEach((t) => {
+      t.enabled = next;
+    });
+    setVideoEnabled(next);
+    socketRef.current?.emit("call:media-state", { videoEnabled: next });
+  };
+
+  const switchCameraFacing = async () => {
+    const nextFacing = cameraFacing === "user" ? "environment" : "user";
+    setCameraFacing(nextFacing);
+    try {
+      const nextCam = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: nextFacing },
+        audio: false,
+      });
+      const newTrack = nextCam.getVideoTracks()[0];
+      if (newTrack && localStreamRef.current) {
+        const oldTrack = localStreamRef.current.getVideoTracks()[0];
+        if (oldTrack) {
+          localStreamRef.current.removeTrack(oldTrack);
+          oldTrack.stop();
+        }
+        localStreamRef.current.addTrack(newTrack);
+        Object.values(peerConnectionsRef.current).forEach((pc) => {
+          const sender = pc.getSenders().find((s) => s.track?.kind === "video");
+          sender?.replaceTrack(newTrack).catch(() => {});
+        });
+        if (localVideoRef.current) {
+          localVideoRef.current.srcObject = localStreamRef.current;
+        }
+      }
+    } catch {}
+  };
+
+  const toggleScreenShare = async () => {
+    if (!screenSharing) {
+      try {
+        const disp = await navigator.mediaDevices.getDisplayMedia({ video: true });
+        screenStreamRef.current = disp;
+        const track = disp.getVideoTracks()[0];
+        Object.values(peerConnectionsRef.current).forEach((pc) => {
+          const sender = pc.getSenders().find((s) => s.track?.kind === "video");
+          sender?.replaceTrack(track).catch(() => {});
+        });
+        if (localVideoRef.current) localVideoRef.current.srcObject = disp;
+        setScreenSharing(true);
+        socketRef.current?.emit("call:media-state", { screenSharing: true });
+        track.onended = () => {
+          stopScreenShare();
+        };
+      } catch {}
+    } else {
+      stopScreenShare();
+    }
+  };
+
+  const stopScreenShare = () => {
+    screenStreamRef.current?.getTracks().forEach((t) => t.stop());
+    screenStreamRef.current = null;
+    const camTrack = localStreamRef.current?.getVideoTracks()[0] || null;
+    Object.values(peerConnectionsRef.current).forEach((pc) => {
+      const sender = pc.getSenders().find((s) => s.track?.kind === "video");
+      sender?.replaceTrack(camTrack).catch(() => {});
+    });
+    if (localVideoRef.current && localStreamRef.current) {
+      localVideoRef.current.srcObject = localStreamRef.current;
+    }
+    setScreenSharing(false);
+    socketRef.current?.emit("call:media-state", { screenSharing: false });
+  };
+
+  const toggleRaiseHand = () => {
+    const next = !handRaised;
+    setHandRaised(next);
+    socketRef.current?.emit("call:media-state", { handRaised: next });
+  };
+
+  const toggleLocalRecording = () => {
+    if (!isRecording) {
+      const stream = screenStreamRef.current || localStreamRef.current;
+      if (!stream || typeof MediaRecorder === "undefined") return;
+      recordedChunksRef.current = [];
+      const mr = new MediaRecorder(stream);
+      mr.ondataavailable = (e) => {
+        if (e.data.size > 0) recordedChunksRef.current.push(e.data);
+      };
+      mr.onstop = () => {
+        const blob = new Blob(recordedChunksRef.current, { type: "video/webm" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = `videohub-call-${Date.now()}.webm`;
+        a.click();
+        URL.revokeObjectURL(url);
+      };
+      mr.start();
+      recorderRef.current = mr;
+      setIsRecording(true);
+    } else {
+      recorderRef.current?.stop();
+      setIsRecording(false);
+    }
+  };
+
+  const sendCallChat = (textToSend?: string, fileMeta?: CallChatMessage["fileMeta"]) => {
+    const finalMsg = (textToSend ?? callChatInput).trim();
+    if (!finalMsg && !fileMeta) return;
+    socketRef.current?.emit("call:chat", { message: finalMsg, fileMeta: fileMeta || null });
+    if (!textToSend) setCallChatInput("");
+  };
+
+  const handleCallFilePick = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (file.size > 1024 * 1024) {
+      setCallError("Max file size for in-call share is 1 MB.");
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      sendCallChat(`Shared file: ${file.name}`, {
+        name: file.name,
+        sizeKb: Math.max(1, Math.round(file.size / 1024)),
+        dataUrl: typeof reader.result === "string" ? reader.result : undefined,
+      });
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const copyMeetingLink = () => {
+    if (typeof window === "undefined") return;
+    const url = `${window.location.origin}${window.location.pathname}?room=${encodeURIComponent(
+      roomInput.trim()
+    )}`;
+    navigator.clipboard?.writeText(url).catch(() => {});
+    setCopiedLink(true);
+    setTimeout(() => setCopiedLink(false), 2000);
+  };
 
   useEffect(() => {
     setCurrentTime(0);
@@ -1182,6 +1651,8 @@ export default function VideoHubPage() {
 
   const isLight = resolvedTheme === "light";
   const currentPlan = user?.subscriptionPlan || "free";
+  const selfParticipant = roomState?.participants.find((p) => p.socketId === selfSocketId);
+  const canModerateCall = Boolean(selfParticipant?.isHost || selfParticipant?.isCoHost);
 
   return (
     <div
@@ -1281,6 +1752,19 @@ export default function VideoHubPage() {
                 <span className="hidden md:inline">Dark</span>
               </button>
             </div>
+
+            <button
+              type="button"
+              onClick={() => setIsCallOpen(true)}
+              className={`flex items-center gap-1.5 rounded-full border px-3 py-2 text-xs font-semibold transition ${
+                isLight
+                  ? "border-sky-300 bg-sky-50 text-sky-800 hover:bg-sky-100"
+                  : "border-sky-500/40 bg-sky-500/10 text-sky-300 hover:bg-sky-500/20"
+              }`}
+            >
+              <Video className="h-3.5 w-3.5 text-sky-400" />
+              <span className="hidden sm:inline">Video Call</span>
+            </button>
 
             <button
               type="button"
@@ -1503,6 +1987,381 @@ export default function VideoHubPage() {
           </div>
         )}
       </main>
+
+      {/* Task 6: Real-Time Video Call Studio Modal */}
+      {isCallOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-black/85 p-4 backdrop-blur-xs">
+          <div className="my-auto max-h-[94vh] w-full max-w-5xl overflow-y-auto rounded-2xl border border-zinc-800 bg-zinc-900 p-5 text-zinc-100 shadow-2xl">
+            <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="flex items-center gap-2 text-lg font-bold">
+                  <Video className="h-5 w-5 text-sky-400" />
+                  <span>VideoHub Real-Time Video Call Room</span>
+                </h2>
+                <p className="text-xs text-zinc-400">
+                  {inCall
+                    ? `Room: ${roomState?.roomId} • Duration: ${formatDuration(callSeconds)} • Participants: ${
+                        roomState?.participants.length || 1
+                      }`
+                    : "Create or join a 1-to-1 or group WebRTC meeting room"}
+                </p>
+              </div>
+
+              <div className="flex items-center gap-2">
+                {inCall && (
+                  <button
+                    type="button"
+                    onClick={copyMeetingLink}
+                    className="flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-800 px-3 py-1.5 text-xs font-medium hover:bg-zinc-700"
+                  >
+                    <Copy className="h-3.5 w-3.5" />
+                    <span>{copiedLink ? "Copied Link" : "Copy Link"}</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (inCall) cleanupCall();
+                    setIsCallOpen(false);
+                  }}
+                  className="rounded-lg px-2.5 py-1 text-xs text-zinc-400 hover:bg-zinc-800 hover:text-white"
+                >
+                  Close
+                </button>
+              </div>
+            </div>
+
+            {callError && (
+              <div className="mb-3 rounded-xl border border-rose-500/40 bg-rose-500/10 px-3.5 py-2 text-xs text-rose-400">
+                {callError}
+              </div>
+            )}
+
+            {!inCall ? (
+              <div className="rounded-2xl border border-zinc-800 bg-zinc-950/70 p-6">
+                <label className="mb-1.5 block text-xs font-semibold text-zinc-400">
+                  Meeting Room ID
+                </label>
+                <div className="flex flex-col gap-3 sm:flex-row">
+                  <input
+                    type="text"
+                    value={roomInput}
+                    onChange={(e) => setRoomInput(e.target.value)}
+                    placeholder="e.g., team-sync-room"
+                    className="flex-1 rounded-xl border border-zinc-700 bg-zinc-900 px-4 py-2.5 text-sm focus:border-sky-500 focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const randomId = `room-${Math.random().toString(36).slice(2, 8)}`;
+                      setRoomInput(randomId);
+                    }}
+                    className="rounded-xl border border-zinc-700 bg-zinc-800 px-4 py-2.5 text-xs font-semibold hover:bg-zinc-700"
+                  >
+                    Generate ID
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => joinVideoCall()}
+                    className="rounded-xl bg-sky-600 px-6 py-2.5 text-sm font-semibold text-white hover:bg-sky-500"
+                  >
+                    Join Call
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 gap-4 lg:grid-cols-3">
+                {/* Video Grid + Controls */}
+                <div className="space-y-3 lg:col-span-2">
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <div className="relative overflow-hidden rounded-xl border border-sky-500/40 bg-zinc-950">
+                      <video
+                        ref={localVideoRef}
+                        autoPlay
+                        playsInline
+                        muted
+                        className="aspect-video w-full object-cover bg-black"
+                      />
+                      <div className="absolute bottom-2 left-2 flex items-center gap-1.5 rounded-lg bg-black/75 px-2.5 py-1 text-[11px] font-medium text-white">
+                        <span>{user?.name || "You"} (You)</span>
+                        {selfParticipant?.isHost && (
+                          <span className="rounded bg-amber-500/20 px-1 text-amber-300">Host</span>
+                        )}
+                        {selfParticipant?.isCoHost && (
+                          <span className="rounded bg-sky-500/20 px-1 text-sky-300">Co-Host</span>
+                        )}
+                        {handRaised && <span>✋</span>}
+                      </div>
+                    </div>
+
+                    {Object.entries(remoteStreams).map(([peerId, stream]) => {
+                      const meta = roomState?.participants.find((p) => p.socketId === peerId);
+                      return (
+                        <RemotePeerTile
+                          key={peerId}
+                          peerId={peerId}
+                          name={meta?.name || "Participant"}
+                          stream={stream}
+                          meta={meta}
+                        />
+                      );
+                    })}
+                  </div>
+
+                  {/* Call Controls Bar */}
+                  <div className="flex flex-wrap items-center justify-center gap-2 rounded-2xl border border-zinc-800 bg-zinc-950/90 p-3">
+                    <button
+                      type="button"
+                      onClick={toggleCallAudio}
+                      className={`flex items-center gap-1 rounded-xl px-3 py-2 text-xs font-semibold ${
+                        audioEnabled ? "bg-zinc-800 text-white hover:bg-zinc-700" : "bg-rose-600 text-white"
+                      }`}
+                    >
+                      {audioEnabled ? <Mic className="h-4 w-4" /> : <MicOff className="h-4 w-4" />}
+                      <span>{audioEnabled ? "Mute" : "Unmute"}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={toggleCallVideo}
+                      className={`flex items-center gap-1 rounded-xl px-3 py-2 text-xs font-semibold ${
+                        videoEnabled ? "bg-zinc-800 text-white hover:bg-zinc-700" : "bg-rose-600 text-white"
+                      }`}
+                    >
+                      {videoEnabled ? <Video className="h-4 w-4" /> : <VideoOff className="h-4 w-4" />}
+                      <span>{videoEnabled ? "Cam Off" : "Cam On"}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={switchCameraFacing}
+                      className="flex items-center gap-1 rounded-xl bg-zinc-800 px-3 py-2 text-xs font-semibold hover:bg-zinc-700"
+                      title="Switch Front / Rear Camera"
+                    >
+                      <SwitchCamera className="h-4 w-4 text-sky-400" />
+                      <span>Flip</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={toggleScreenShare}
+                      className={`flex items-center gap-1 rounded-xl px-3 py-2 text-xs font-semibold ${
+                        screenSharing ? "bg-emerald-600 text-white" : "bg-zinc-800 hover:bg-zinc-700"
+                      }`}
+                    >
+                      <ScreenShare className="h-4 w-4" />
+                      <span>{screenSharing ? "Stop Share" : "Share Screen"}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={toggleRaiseHand}
+                      className={`flex items-center gap-1 rounded-xl px-3 py-2 text-xs font-semibold ${
+                        handRaised ? "bg-amber-500 text-zinc-950" : "bg-zinc-800 hover:bg-zinc-700"
+                      }`}
+                    >
+                      <Hand className="h-4 w-4" />
+                      <span>{handRaised ? "Lower" : "Raise"}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={toggleLocalRecording}
+                      className={`flex items-center gap-1 rounded-xl px-3 py-2 text-xs font-semibold ${
+                        isRecording ? "bg-rose-600 text-white animate-pulse" : "bg-zinc-800 hover:bg-zinc-700"
+                      }`}
+                    >
+                      <Disc className="h-4 w-4" />
+                      <span>{isRecording ? "Stop Rec" : "Record"}</span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={cleanupCall}
+                      className="flex items-center gap-1 rounded-xl bg-rose-600 px-4 py-2 text-xs font-semibold text-white hover:bg-rose-500"
+                    >
+                      <PhoneOff className="h-4 w-4" />
+                      <span>Leave</span>
+                    </button>
+                  </div>
+
+                  {/* Host Moderation Controls */}
+                  {canModerateCall && roomState && (
+                    <div className="rounded-xl border border-amber-500/30 bg-amber-500/5 p-3 text-xs">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-semibold text-amber-300">Host Moderation Controls</span>
+                        <div className="flex flex-wrap gap-2">
+                          <button
+                            type="button"
+                            onClick={() => socketRef.current?.emit("call:moderate", { action: "toggle-lock" })}
+                            className="flex items-center gap-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 hover:bg-zinc-800"
+                          >
+                            {roomState.locked ? <Lock className="h-3.5 w-3.5 text-rose-400" /> : <Unlock className="h-3.5 w-3.5 text-emerald-400" />}
+                            <span>{roomState.locked ? "Unlock Room" : "Lock Room"}</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() =>
+                              socketRef.current?.emit("call:moderate", {
+                                action: "update-permissions",
+                                permissions: { allowScreenShare: !roomState.permissions.allowScreenShare },
+                              })
+                            }
+                            className="rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 hover:bg-zinc-800"
+                          >
+                            Screen Share: {roomState.permissions.allowScreenShare ? "ON" : "OFF"}
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() =>
+                              socketRef.current?.emit("call:moderate", {
+                                action: "update-permissions",
+                                permissions: { allowChat: !roomState.permissions.allowChat },
+                              })
+                            }
+                            className="rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1 hover:bg-zinc-800"
+                          >
+                            Chat: {roomState.permissions.allowChat ? "ON" : "OFF"}
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                </div>
+
+                {/* Participants & In-Call Chat */}
+                <div className="flex flex-col justify-between rounded-xl border border-zinc-800 bg-zinc-950/80 p-3.5">
+                  <div>
+                    <h3 className="mb-2 flex items-center gap-1.5 text-xs font-bold uppercase text-zinc-400">
+                      <Users className="h-3.5 w-3.5 text-sky-400" />
+                      <span>Participants ({roomState?.participants.length || 1})</span>
+                    </h3>
+                    <div className="max-h-36 space-y-1.5 overflow-y-auto text-xs">
+                      {(roomState?.participants || []).map((p) => (
+                        <div
+                          key={p.socketId}
+                          className="flex items-center justify-between gap-2 rounded-lg bg-zinc-900 px-2.5 py-1.5"
+                        >
+                          <span className="truncate font-medium">
+                            {p.name} {p.handRaised ? "✋" : ""}
+                          </span>
+                          {canModerateCall && p.socketId !== selfSocketId && (
+                            <div className="flex items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  socketRef.current?.emit("call:moderate", {
+                                    action: "mute-user",
+                                    targetSocketId: p.socketId,
+                                  })
+                                }
+                                className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] hover:bg-zinc-700"
+                              >
+                                Mute
+                              </button>
+                              {selfParticipant?.isHost && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    socketRef.current?.emit("call:moderate", {
+                                      action: "toggle-cohost",
+                                      targetSocketId: p.socketId,
+                                    })
+                                  }
+                                  className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] hover:bg-zinc-700"
+                                >
+                                  {p.isCoHost ? "Un-CoHost" : "Co-Host"}
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  socketRef.current?.emit("call:moderate", {
+                                    action: "kick-user",
+                                    targetSocketId: p.socketId,
+                                  })
+                                }
+                                className="rounded bg-rose-950 px-1.5 py-0.5 text-[10px] text-rose-300 hover:bg-rose-900"
+                                title="Remove participant"
+                              >
+                                <UserMinus className="h-3 w-3" />
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="mt-4 flex flex-1 flex-col border-t border-zinc-800 pt-3">
+                    <h3 className="mb-2 text-xs font-bold uppercase text-zinc-400">In-Call Chat</h3>
+                    <div className="mb-2 flex gap-1">
+                      {CALL_EMOJIS.map((em) => (
+                        <button
+                          key={em}
+                          type="button"
+                          onClick={() => sendCallChat(em)}
+                          className="rounded bg-zinc-900 px-1.5 py-0.5 text-xs hover:bg-zinc-800"
+                        >
+                          {em}
+                        </button>
+                      ))}
+                      <label className="ml-auto cursor-pointer rounded bg-zinc-800 px-2 py-0.5 text-[10px] hover:bg-zinc-700">
+                        File
+                        <input type="file" onChange={handleCallFilePick} className="hidden" />
+                      </label>
+                    </div>
+
+                    <div className="mb-2.5 max-h-40 flex-1 space-y-1.5 overflow-y-auto pr-1 text-xs">
+                      {callChatList.map((m) => (
+                        <div key={m.id} className="rounded-lg bg-zinc-900/90 px-2.5 py-1.5">
+                          <span className="font-semibold text-sky-400">{m.senderName}: </span>
+                          <span className="text-zinc-200">{m.message}</span>
+                          {m.fileMeta?.dataUrl && (
+                            <div className="mt-1">
+                              <a
+                                href={m.fileMeta.dataUrl}
+                                download={m.fileMeta.name}
+                                className="text-[11px] text-emerald-400 underline"
+                              >
+                                Download {m.fileMeta.name} ({m.fileMeta.sizeKb} KB)
+                              </a>
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+
+                    <form
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        sendCallChat();
+                      }}
+                      className="flex gap-1.5"
+                    >
+                      <input
+                        type="text"
+                        value={callChatInput}
+                        onChange={(e) => setCallChatInput(e.target.value)}
+                        placeholder="Message room..."
+                        className="flex-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-1.5 text-xs focus:border-sky-500 focus:outline-none"
+                      />
+                      <button
+                        type="submit"
+                        className="rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-500"
+                      >
+                        <Send className="h-3.5 w-3.5" />
+                      </button>
+                    </form>
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
 
       {isPlansOpen && (
         <div className="fixed inset-0 z-50 flex items-center justify-center overflow-y-auto bg-black/80 p-4 backdrop-blur-xs">
@@ -2480,7 +3339,6 @@ export default function VideoHubPage() {
               </p>
             )}
 
-            {/* Task 1: Multilingual & Moderated Comments */}
             <div className="mt-6">
               <h3 className="text-sm font-semibold text-zinc-200">
                 Comments ({activeVideo.comments?.length || 0})
