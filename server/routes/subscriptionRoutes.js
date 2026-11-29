@@ -1,10 +1,10 @@
-﻿const express = require("express");
-const crypto = require("crypto");
+﻿const crypto = require("crypto");
+const express = require("express");
 const Razorpay = require("razorpay");
-const nodemailer = require("nodemailer");
 const User = require("../models/User");
 const Subscription = require("../models/Subscription");
 const { authRequired } = require("../middleware/auth");
+const { sendSubscriptionReceiptEmail } = require("../utils/otpMailer");
 
 const router = express.Router();
 
@@ -56,8 +56,8 @@ const PLANS = {
     name: "Gold",
     priceInr: 499,
     durationDays: 30,
-    maxDownloadsPerDay: 999,
-    maxWatchMinutes: 99999,
+    maxDownloadsPerDay: 999999,
+    maxWatchMinutes: 999999,
     badge: "Unlimited",
     features: [
       "Unlimited video downloads",
@@ -67,6 +67,18 @@ const PLANS = {
   },
 };
 
+function getCycleMeta(basePrice, cycle) {
+  const valid = ["monthly", "quarterly", "yearly"].includes(cycle) ? cycle : "monthly";
+  if (basePrice === 0) return { billingCycle: "monthly", amountInr: 0, durationDays: 0 };
+  if (valid === "quarterly") {
+    return { billingCycle: "quarterly", amountInr: Math.round(basePrice * 3 * 0.9), durationDays: 90 };
+  }
+  if (valid === "yearly") {
+    return { billingCycle: "yearly", amountInr: Math.round(basePrice * 12 * 0.8), durationDays: 365 };
+  }
+  return { billingCycle: "monthly", amountInr: basePrice, durationDays: 30 };
+}
+
 function getRazorpayClient() {
   const keyId = process.env.RAZORPAY_KEY_ID;
   const keySecret = process.env.RAZORPAY_KEY_SECRET;
@@ -74,36 +86,13 @@ function getRazorpayClient() {
   return new Razorpay({ key_id: keyId, key_secret: keySecret });
 }
 
-async function sendReceiptEmail(user, sub) {
-  const host = process.env.SMTP_HOST;
-  const port = Number(process.env.SMTP_PORT || 587);
-  const smtpUser = process.env.SMTP_USER;
-  const smtpPass = process.env.SMTP_PASS;
-  if (!host || !smtpUser || !smtpPass || !user?.email) return;
-
-  try {
-    const transporter = nodemailer.createTransport({
-      host,
-      port,
-      secure: port === 465,
-      auth: { user: smtpUser, pass: smtpPass },
-    });
-
-    await transporter.sendMail({
-      from: process.env.SMTP_FROM || `"VideoHub Billing" <${smtpUser}>`,
-      to: user.email,
-      subject: `VideoHub Invoice ${sub.invoiceNumber} — ${PLANS[sub.plan]?.name || sub.plan} Plan`,
-      text: `Thank you ${user.name}! Your ${PLANS[sub.plan]?.name} subscription (₹${sub.priceInr}) is active until ${
-        sub.expiresAt ? new Date(sub.expiresAt).toLocaleDateString("en-IN") : "N/A"
-      }. Invoice: ${sub.invoiceNumber}`,
-    });
-  } catch (err) {
-    console.warn("Receipt email skipped:", err.message);
-  }
+function generateInvoiceNumber() {
+  const stamp = new Date().toISOString().slice(0, 10).replace(/-/g, "");
+  const rand = Math.floor(100000 + Math.random() * 900000);
+  return `INV-VH-${stamp}-${rand}`;
 }
 
-async function syncUserSubscriptionExpiry(user) {
-  if (!user) return null;
+async function syncUserExpiryIfNeeded(user) {
   const now = new Date();
   if (
     user.subscriptionPlan &&
@@ -122,63 +111,59 @@ async function syncUserSubscriptionExpiry(user) {
   return user;
 }
 
-// Public plans list
-router.get("/plans", (_req, res) => {
-  res.json({
-    plans: Object.values(PLANS),
-    razorpayConfigured: Boolean(process.env.RAZORPAY_KEY_ID && process.env.RAZORPAY_KEY_SECRET),
-    razorpayKeyId: process.env.RAZORPAY_KEY_ID || "",
-  });
+router.get("/plans", (req, res) => {
+  res.json({ plans: Object.values(PLANS) });
 });
 
-// Current active plan for logged-in user (auto-downgrades expired plan)
 router.get("/current", authRequired, async (req, res) => {
   try {
-    const found = await User.findById(req.user.id).select("-password");
-    if (!found) return res.status(404).json({ message: "User not found" });
-
-    const user = await syncUserSubscriptionExpiry(found);
-    const activePlanId = user.subscriptionPlan || "free";
-    const planMeta = PLANS[activePlanId] || PLANS.free;
-
-    res.json({
-      plan: activePlanId,
-      planDetails: planMeta,
-      subscriptionExpiresAt: user.subscriptionExpiresAt || null,
-    });
-  } catch (err) {
-    res.status(500).json({ message: "Failed to load subscription", error: err.message });
-  }
-});
-
-// Create Razorpay order (or sandbox order if keys not set)
-router.post("/create-order", authRequired, async (req, res) => {
-  try {
-    const { planId } = req.body;
-    const planMeta = PLANS[planId];
-    if (!planMeta || planMeta.id === "free") {
-      return res.status(400).json({ message: "Select a paid plan (bronze, silver, or gold)" });
-    }
-
     const user = await User.findById(req.user.id);
     if (!user) return res.status(404).json({ message: "User not found" });
 
-    const invoiceNumber = `INV-VH-${Date.now().toString(36).toUpperCase()}-${Math.floor(
-      100 + Math.random() * 900
-    )}`;
+    await syncUserExpiryIfNeeded(user);
+    const planId = user.subscriptionPlan || "free";
+    const planMeta = PLANS[planId] || PLANS.free;
 
+    const latestActive = await Subscription.findOne({
+      userId: user._id,
+      status: "active",
+    }).sort({ createdAt: -1 });
+
+    res.json({
+      plan: planId,
+      planMeta,
+      subscriptionExpiresAt: user.subscriptionExpiresAt,
+      latestSubscription: latestActive,
+    });
+  } catch (err) {
+    res.status(500).json({ message: "Failed to load subscription status", error: err.message });
+  }
+});
+
+router.post("/create-order", authRequired, async (req, res) => {
+  try {
+    const { planId, billingCycle } = req.body;
+    const planMeta = PLANS[planId];
+    if (!planMeta || planMeta.id === "free") {
+      return res.status(400).json({ message: "Select a valid paid plan (bronze, silver, gold)" });
+    }
+
+    const cycleMeta = getCycleMeta(planMeta.priceInr, billingCycle);
+    const invoiceNumber = generateInvoiceNumber();
     const rzp = getRazorpayClient();
-    let orderId = `order_sandbox_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+
+    let orderId = `order_sim_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
     let mode = "sandbox";
 
     if (rzp) {
       const order = await rzp.orders.create({
-        amount: planMeta.priceInr * 100, // paise
+        amount: cycleMeta.amountInr * 100,
         currency: "INR",
         receipt: invoiceNumber,
         notes: {
-          userId: String(user._id),
-          plan: planMeta.id,
+          userId: String(req.user.id),
+          planId: planMeta.id,
+          billingCycle: cycleMeta.billingCycle,
         },
       });
       orderId = order.id;
@@ -186,36 +171,34 @@ router.post("/create-order", authRequired, async (req, res) => {
     }
 
     const sub = await Subscription.create({
-      userId: user._id,
+      userId: req.user.id,
       plan: planMeta.id,
-      priceInr: planMeta.priceInr,
-      status: "created",
-      razorpayOrderId: orderId,
+      billingCycle: cycleMeta.billingCycle,
+      priceInr: cycleMeta.amountInr,
+      currency: "INR",
+      status: "pending",
       invoiceNumber,
-      mode,
+      razorpayOrderId: orderId,
     });
 
     res.status(201).json({
-      orderId,
-      amountPaise: planMeta.priceInr * 100,
-      priceInr: planMeta.priceInr,
-      currency: "INR",
-      plan: planMeta,
-      invoiceNumber: sub.invoiceNumber,
       mode,
+      orderId,
+      amountInr: cycleMeta.amountInr,
+      amountPaise: cycleMeta.amountInr * 100,
+      currency: "INR",
+      billingCycle: cycleMeta.billingCycle,
+      durationDays: cycleMeta.durationDays,
       razorpayKeyId: process.env.RAZORPAY_KEY_ID || "",
-      customer: {
-        name: user.name,
-        email: user.email,
-        contact: user.phone || "",
-      },
+      invoiceNumber,
+      subscriptionId: sub._id,
+      plan: planMeta,
     });
   } catch (err) {
-    res.status(500).json({ message: "Failed to create payment order", error: err.message });
+    res.status(500).json({ message: "Failed to initialize payment order", error: err.message });
   }
 });
 
-// Verify payment & activate subscription
 router.post("/verify-payment", authRequired, async (req, res) => {
   try {
     const {
@@ -223,75 +206,110 @@ router.post("/verify-payment", authRequired, async (req, res) => {
       razorpayOrderId,
       razorpayPaymentId,
       razorpaySignature,
-      sandboxConfirm = false,
+      sandboxConfirm,
     } = req.body;
 
     const planMeta = PLANS[planId];
     if (!planMeta || planMeta.id === "free") {
-      return res.status(400).json({ message: "Invalid subscription plan" });
+      return res.status(400).json({ message: "Invalid plan ID" });
     }
 
-    const user = await User.findById(req.user.id);
-    if (!user) return res.status(404).json({ message: "User not found" });
+    const sub = await Subscription.findOne({
+      userId: req.user.id,
+      razorpayOrderId,
+    });
+    if (!sub) {
+      return res.status(404).json({ message: "Pending order record not found" });
+    }
 
     const keySecret = process.env.RAZORPAY_KEY_SECRET;
-    let verified = false;
-
-    if (keySecret && razorpayOrderId && razorpayPaymentId && razorpaySignature) {
-      const expected = crypto
+    if (keySecret && !sandboxConfirm) {
+      if (!razorpayPaymentId || !razorpaySignature) {
+        return res.status(400).json({ message: "Missing Razorpay payment signature fields" });
+      }
+      const expectedSig = crypto
         .createHmac("sha256", keySecret)
         .update(`${razorpayOrderId}|${razorpayPaymentId}`)
         .digest("hex");
-      verified = expected === razorpaySignature;
-      if (!verified) {
-        return res.status(400).json({ message: "Invalid Razorpay payment signature" });
+
+      if (expectedSig !== razorpaySignature) {
+        sub.status = "failed";
+        await sub.save();
+        return res.status(400).json({ message: "Payment signature verification failed" });
       }
-    } else if (!keySecret && sandboxConfirm) {
-      verified = true;
-    } else {
-      return res.status(400).json({ message: "Payment verification details missing" });
     }
 
+    const durationDays =
+      sub.billingCycle === "yearly" ? 365 : sub.billingCycle === "quarterly" ? 90 : planMeta.durationDays || 30;
     const now = new Date();
-    const baseDate =
-      user.subscriptionExpiresAt && new Date(user.subscriptionExpiresAt) > now
-        ? new Date(user.subscriptionExpiresAt)
-        : now;
-    const expiresAt = new Date(baseDate.getTime() + planMeta.durationDays * 24 * 60 * 60 * 1000);
+    const expiresAt = new Date(now.getTime() + durationDays * 24 * 60 * 60 * 1000);
 
     await Subscription.updateMany(
-      { userId: user._id, status: "active" },
-      { $set: { status: "cancelled" } }
+      { userId: req.user.id, status: "active" },
+      { $set: { status: "expired" } }
     );
 
-    let sub = await Subscription.findOne({ razorpayOrderId, userId: user._id });
-    if (!sub) {
-      sub = new Subscription({
-        userId: user._id,
-        plan: planMeta.id,
-        priceInr: planMeta.priceInr,
-        invoiceNumber: `INV-VH-${Date.now().toString(36).toUpperCase()}`,
-        mode: keySecret ? "razorpay" : "sandbox",
-      });
-    }
-
     sub.status = "active";
-    sub.razorpayOrderId = razorpayOrderId || sub.razorpayOrderId;
-    sub.razorpayPaymentId = razorpayPaymentId || `pay_sandbox_${Date.now()}`;
+    sub.razorpayPaymentId = razorpayPaymentId || `pay_sim_${Date.now()}`;
     sub.razorpaySignature = razorpaySignature || "sandbox_verified";
     sub.startedAt = now;
     sub.expiresAt = expiresAt;
     await sub.save();
 
-    user.subscriptionPlan = planMeta.id;
-    user.subscriptionExpiresAt = expiresAt;
-    await user.save();
+    const user = await User.findById(req.user.id);
+    if (user) {
+      user.subscriptionPlan = planMeta.id;
+      user.subscriptionExpiresAt = expiresAt;
+      await user.save();
 
-    await sendReceiptEmail(user, sub);
+      await sendSubscriptionReceiptEmail({
+        to: user.email,
+        userName: user.name,
+        planName: `${planMeta.name} (${sub.billingCycle})`,
+        amountInr: sub.priceInr,
+        invoiceNumber: sub.invoiceNumber,
+        orderId: sub.razorpayOrderId,
+        paymentId: sub.razorpayPaymentId,
+        expiresAt,
+      });
+    }
 
     res.json({
-      message: `${planMeta.name} plan activated successfully!`,
+      message: `${planMeta.name} subscription activated`,
       subscription: sub,
+      user: user
+        ? {
+            id: user._id,
+            name: user.name,
+            email: user.email,
+            phone: user.phone || "",
+            channelName: user.channelName,
+            preferredTheme: user.preferredTheme || "auto",
+            subscriptionPlan: user.subscriptionPlan,
+            subscriptionExpiresAt: user.subscriptionExpiresAt,
+          }
+        : null,
+    });
+  } catch (err) {
+    res.status(500).json({ message: "Payment verification error", error: err.message });
+  }
+});
+
+router.post("/cancel", authRequired, async (req, res) => {
+  try {
+    const user = await User.findById(req.user.id);
+    if (!user) return res.status(404).json({ message: "User not found" });
+
+    await Subscription.updateMany(
+      { userId: user._id, status: "active" },
+      { $set: { status: "cancelled" } }
+    );
+    user.subscriptionPlan = "free";
+    user.subscriptionExpiresAt = null;
+    await user.save();
+
+    res.json({
+      message: "Subscription cancelled; reverted to Free plan.",
       user: {
         id: user._id,
         name: user.name,
@@ -299,20 +317,21 @@ router.post("/verify-payment", authRequired, async (req, res) => {
         phone: user.phone || "",
         channelName: user.channelName,
         preferredTheme: user.preferredTheme || "auto",
-        subscriptionPlan: user.subscriptionPlan,
-        subscriptionExpiresAt: user.subscriptionExpiresAt,
+        subscriptionPlan: "free",
+        subscriptionExpiresAt: null,
       },
     });
   } catch (err) {
-    res.status(500).json({ message: "Payment verification failed", error: err.message });
+    res.status(500).json({ message: "Failed to cancel subscription", error: err.message });
   }
 });
 
-// User invoices / subscription history
 router.get("/invoices", authRequired, async (req, res) => {
   try {
-    const list = await Subscription.find({ userId: req.user.id }).sort({ createdAt: -1 }).limit(25);
-    res.json({ invoices: list });
+    const invoices = await Subscription.find({ userId: req.user.id })
+      .sort({ createdAt: -1 })
+      .limit(25);
+    res.json({ invoices });
   } catch (err) {
     res.status(500).json({ message: "Failed to load invoices", error: err.message });
   }
