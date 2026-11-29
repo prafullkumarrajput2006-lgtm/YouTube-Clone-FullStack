@@ -102,8 +102,8 @@ router.post("/:videoId", authRequired, async (req, res) => {
     const ip = getClientIp(req);
     const { label: device } = parseDeviceInfo(req);
     const isUnlimited = dailyLimit >= 999999;
+    const fileSizeMb = video.fileSizeMb || 48;
 
-    // Prevent duplicate download of same video within 2 minutes from double-counting
     const recentSame = await DownloadAudit.findOne({
       userId: user._id,
       videoId: video._id,
@@ -118,6 +118,7 @@ router.post("/:videoId", authRequired, async (req, res) => {
         duplicateWindow: true,
         downloadUrl: video.videoUrl,
         videoTitle: video.title,
+        fileSizeMb,
         quota: {
           plan,
           dailyLimit: isUnlimited ? "Unlimited" : dailyLimit,
@@ -133,6 +134,7 @@ router.post("/:videoId", authRequired, async (req, res) => {
         userId: user._id,
         videoId: video._id,
         videoTitle: video.title,
+        fileSizeMb,
         planAtDownload: plan,
         ip,
         device,
@@ -154,6 +156,7 @@ router.post("/:videoId", authRequired, async (req, res) => {
       userId: user._id,
       videoId: video._id,
       videoTitle: video.title,
+      fileSizeMb,
       planAtDownload: plan,
       ip,
       device,
@@ -168,7 +171,7 @@ router.post("/:videoId", authRequired, async (req, res) => {
       allowed: true,
       downloadUrl: video.videoUrl,
       videoTitle: video.title,
-      fileSizeMb: video.fileSizeMb || 48,
+      fileSizeMb,
       auditId: audit._id,
       quota: {
         plan,
