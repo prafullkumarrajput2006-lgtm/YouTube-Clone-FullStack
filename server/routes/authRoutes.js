@@ -1,16 +1,15 @@
-﻿const express = require("express");
+﻿const crypto = require("crypto");
+const express = require("express");
 const bcrypt = require("bcryptjs");
 const jwt = require("jsonwebtoken");
-const crypto = require("crypto");
 const User = require("../models/User");
-const OtpVerification = require("../models/OtpVerification");
+const OtpChallenge = require("../models/OtpChallenge");
 const { authRequired } = require("../middleware/auth");
 const {
-  generateOtpCode,
-  hashOtp,
   getClientIp,
-  getCityFromHeaders,
   parseDeviceInfo,
+  lookupGeoLocation,
+  maskDestination,
   sendOtpNotification,
 } = require("../utils/otpMailer");
 
@@ -18,13 +17,18 @@ const router = express.Router();
 
 function signToken(user) {
   return jwt.sign(
-    { id: user._id, name: user.name, email: user.email, channelName: user.channelName },
+    {
+      id: user._id.toString(),
+      email: user.email,
+      name: user.name,
+      channelName: user.channelName,
+    },
     process.env.JWT_SECRET,
     { expiresIn: "7d" }
   );
 }
 
-function buildUserPayload(user) {
+function serializeUser(user) {
   return {
     id: user._id,
     name: user.name,
@@ -32,55 +36,18 @@ function buildUserPayload(user) {
     phone: user.phone || "",
     channelName: user.channelName,
     preferredTheme: user.preferredTheme || "auto",
+    subscriptionPlan: user.subscriptionPlan || "free",
+    subscriptionExpiresAt: user.subscriptionExpiresAt || null,
   };
 }
 
-function resolveDeviceId(req, bodyDeviceId) {
-  if (typeof bodyDeviceId === "string" && bodyDeviceId.trim().length >= 6) {
-    return bodyDeviceId.trim().slice(0, 120);
-  }
-  const ip = getClientIp(req);
-  const { userAgent } = parseDeviceInfo(req);
-  return crypto.createHash("sha256").update(`${ip}|${userAgent}`).digest("hex").slice(0, 24);
-}
-
-function appendLoginHistory(user, entry) {
-  user.loginHistory = Array.isArray(user.loginHistory) ? user.loginHistory : [];
-  user.loginHistory.unshift({
-    timestamp: new Date(),
-    ...entry,
-  });
-  if (user.loginHistory.length > 30) {
-    user.loginHistory = user.loginHistory.slice(0, 30);
-  }
-}
-
-function upsertTrustedDevice(user, { deviceId, label, userAgent, ip, city }) {
-  user.trustedDevices = Array.isArray(user.trustedDevices) ? user.trustedDevices : [];
-  const idx = user.trustedDevices.findIndex((d) => d.deviceId === deviceId);
-  if (idx >= 0) {
-    user.trustedDevices[idx].lastUsedAt = new Date();
-    user.trustedDevices[idx].ip = ip;
-    user.trustedDevices[idx].city = city;
-    user.trustedDevices[idx].label = label;
-  } else {
-    user.trustedDevices.unshift({
-      deviceId,
-      label,
-      userAgent,
-      ip,
-      city,
-      lastUsedAt: new Date(),
-    });
-  }
-  if (user.trustedDevices.length > 10) {
-    user.trustedDevices = user.trustedDevices.slice(0, 10);
-  }
+function pushLoginHistory(user, entry) {
+  user.loginHistory = [entry, ...(user.loginHistory || [])].slice(0, 25);
 }
 
 router.post("/register", async (req, res) => {
   try {
-    const { name, email, password, channelName, phone } = req.body;
+    const { name, email, password, channelName, phone, deviceId } = req.body;
     if (!name || !email || !password) {
       return res.status(400).json({ message: "Name, email, and password are required" });
     }
@@ -90,33 +57,45 @@ router.post("/register", async (req, res) => {
 
     const existing = await User.findOne({ email: email.toLowerCase().trim() });
     if (existing) {
-      return res.status(400).json({ message: "An account with this email already exists" });
+      return res.status(409).json({ message: "An account with this email already exists" });
     }
 
-    const hashedPassword = await bcrypt.hash(password, 10);
+    const passwordHash = await bcrypt.hash(password, 10);
+    const cleanDeviceId =
+      (deviceId && String(deviceId).trim()) ||
+      `dev_${crypto.randomBytes(8).toString("hex")}`;
     const ip = getClientIp(req);
-    const city = getCityFromHeaders(req, ip);
-    const { label, userAgent } = parseDeviceInfo(req);
-    const deviceId = resolveDeviceId(req, req.body.deviceId);
+    const geo = await lookupGeoLocation(ip);
+    const devInfo = parseDeviceInfo(req);
 
     const user = await User.create({
       name: name.trim(),
       email: email.toLowerCase().trim(),
-      phone: typeof phone === "string" ? phone.trim() : "",
-      password: hashedPassword,
-      channelName: (channelName && channelName.trim()) || name.trim(),
+      phone: phone ? String(phone).trim() : "",
+      passwordHash,
+      channelName: (channelName && channelName.trim()) || `${name.trim()} Channel`,
       preferredTheme: "auto",
-      trustedDevices: [{ deviceId, label, userAgent, ip, city, lastUsedAt: new Date() }],
+      subscriptionPlan: "free",
+      trustedDevices: [
+        {
+          deviceId: cleanDeviceId,
+          label: devInfo.label,
+          userAgent: devInfo.userAgent,
+          ip,
+          city: geo.formatted,
+          lastUsedAt: new Date(),
+        },
+      ],
       loginHistory: [
         {
           timestamp: new Date(),
           ip,
-          city,
-          device: label,
-          deviceId,
-          channel: "none",
+          city: geo.formatted,
+          device: devInfo.label,
+          deviceId: cleanDeviceId,
+          channel: "password",
           status: "success",
-          reason: "Account registered & device trusted",
+          reason: "Account created & initial device trusted",
         },
       ],
     });
@@ -124,7 +103,7 @@ router.post("/register", async (req, res) => {
     const token = signToken(user);
     res.status(201).json({
       token,
-      user: buildUserPayload(user),
+      user: serializeUser(user),
     });
   } catch (err) {
     res.status(500).json({ message: "Registration failed", error: err.message });
@@ -133,109 +112,130 @@ router.post("/register", async (req, res) => {
 
 router.post("/login", async (req, res) => {
   try {
-    const { email, password, otpChannel = "email", trustDevice = true } = req.body;
+    const { email, password, deviceId, otpChannel, trustDevice } = req.body;
     if (!email || !password) {
       return res.status(400).json({ message: "Email and password are required" });
     }
-
-    const ip = getClientIp(req);
-    const city = getCityFromHeaders(req, ip);
-    const { label, userAgent } = parseDeviceInfo(req);
-    const deviceId = resolveDeviceId(req, req.body.deviceId);
 
     const user = await User.findOne({ email: email.toLowerCase().trim() });
     if (!user) {
       return res.status(401).json({ message: "Invalid email or password" });
     }
 
-    const valid = await bcrypt.compare(password, user.password);
+    const valid = await bcrypt.compare(password, user.passwordHash);
     if (!valid) {
-      appendLoginHistory(user, {
-        ip,
-        city,
-        device: label,
-        deviceId,
-        channel: "none",
-        status: "failed",
-        reason: "Invalid credentials",
+      const ipFail = getClientIp(req);
+      const geoFail = await lookupGeoLocation(ipFail);
+      pushLoginHistory(user, {
+        timestamp: new Date(),
+        ip: ipFail,
+        city: geoFail.formatted,
+        device: parseDeviceInfo(req).label,
+        deviceId: String(deviceId || ""),
+        channel: "password",
+        status: "failed_password",
+        reason: "Invalid password attempt",
       });
       await user.save();
       return res.status(401).json({ message: "Invalid email or password" });
     }
 
-    const isTrusted = Array.isArray(user.trustedDevices)
-      ? user.trustedDevices.some((d) => d.deviceId === deviceId)
-      : false;
+    const ip = getClientIp(req);
+    const geo = await lookupGeoLocation(ip);
+    const devInfo = parseDeviceInfo(req);
+    const cleanDeviceId = (deviceId && String(deviceId).trim()) || "";
+    const trustedMaxAgeMs = Number(process.env.TRUSTED_DEVICE_DAYS || 30) * 24 * 60 * 60 * 1000;
 
-    const chosenChannel = otpChannel === "sms" && user.phone ? "sms" : "email";
-    const destination = chosenChannel === "sms" ? user.phone : user.email;
+    const matchedDevice = cleanDeviceId
+      ? (user.trustedDevices || []).find(
+          (d) =>
+            d.deviceId === cleanDeviceId &&
+            Date.now() - new Date(d.lastUsedAt || 0).getTime() <= trustedMaxAgeMs
+        )
+      : null;
 
-    if (!isTrusted || req.body.requireOtp === true) {
-      const code = generateOtpCode();
-      await OtpVerification.deleteMany({ userId: user._id, deviceId });
+    if (matchedDevice && matchedDevice.ip === ip) {
+      matchedDevice.lastUsedAt = new Date();
+      matchedDevice.ip = ip;
+      matchedDevice.city = geo.formatted;
+      matchedDevice.label = devInfo.label;
 
-      const challenge = await OtpVerification.create({
-        userId: user._id,
-        channel: chosenChannel,
-        destination,
-        otpHash: hashOtp(code),
-        deviceId,
-        deviceLabel: label,
-        userAgent,
+      pushLoginHistory(user, {
+        timestamp: new Date(),
         ip,
-        city,
-        trustDevice: Boolean(trustDevice),
-        expiresAt: new Date(Date.now() + 5 * 60 * 1000),
-      });
-
-      appendLoginHistory(user, {
-        ip,
-        city,
-        device: label,
-        deviceId,
-        channel: chosenChannel,
-        status: "otp_required",
-        reason: "Unrecognized device/session — OTP verification sent",
+        city: geo.formatted,
+        device: devInfo.label,
+        deviceId: cleanDeviceId,
+        channel: "trusted_device",
+        status: "success",
+        reason: "Trusted device & IP verified",
       });
       await user.save();
 
-      const notify = await sendOtpNotification({
-        channel: chosenChannel,
-        destination,
-        code,
-        deviceLabel: label,
-        city,
-      });
-
-      return res.status(202).json({
-        otpRequired: true,
-        challengeId: challenge._id,
-        channel: chosenChannel,
-        maskedDestination:
-          chosenChannel === "sms"
-            ? destination.replace(/.(?=.{4})/g, "*")
-            : destination.replace(/^(.)(.*)(@.*)$/, (_, a, b, c) => `${a}${"*".repeat(Math.max(b.length, 2))}${c}`),
-        message: `OTP sent via ${chosenChannel.toUpperCase()} for verification.`,
-        ...(notify.devOtp ? { devOtp: notify.devOtp } : {}),
+      const token = signToken(user);
+      return res.json({
+        token,
+        user: serializeUser(user),
       });
     }
 
-    upsertTrustedDevice(user, { deviceId, label, userAgent, ip, city });
-    appendLoginHistory(user, {
+    const chosenChannel =
+      otpChannel === "sms" && user.phone && user.phone.trim() ? "sms" : "email";
+    const destination = chosenChannel === "sms" ? user.phone.trim() : user.email;
+    const otpCode = String(crypto.randomInt(100000, 999999));
+    const otpHash = await bcrypt.hash(otpCode, 8);
+    const challengeDeviceId = cleanDeviceId || `dev_${crypto.randomBytes(8).toString("hex")}`;
+
+    await OtpChallenge.deleteMany({ userId: user._id });
+
+    const challenge = await OtpChallenge.create({
+      userId: user._id,
+      otpHash,
+      channel: chosenChannel,
+      destination,
+      deviceId: challengeDeviceId,
+      deviceLabel: devInfo.label,
+      userAgent: devInfo.userAgent,
       ip,
-      city,
-      device: label,
-      deviceId,
-      channel: "none",
-      status: "success",
-      reason: "Verified trusted device",
+      city: geo.formatted,
+      trustDevice: trustDevice !== false,
+      expiresAt: new Date(Date.now() + 10 * 60 * 1000),
+    });
+
+    const delivery = await sendOtpNotification({
+      channel: chosenChannel,
+      toEmail: user.email,
+      toPhone: user.phone,
+      otp: otpCode,
+      deviceLabel: devInfo.label,
+      ip,
+    });
+
+    pushLoginHistory(user, {
+      timestamp: new Date(),
+      ip,
+      city: geo.formatted,
+      device: devInfo.label,
+      deviceId: challengeDeviceId,
+      channel: chosenChannel,
+      status: "otp_sent",
+      reason: matchedDevice ? "New IP address or location detected" : "Unrecognized browser or device",
     });
     await user.save();
 
-    const token = signToken(user);
-    res.json({
-      token,
-      user: buildUserPayload(user),
+    const showDevOtp =
+      process.env.NODE_ENV !== "production" || delivery.mode === "console_fallback";
+
+    return res.status(202).json({
+      otpRequired: true,
+      challengeId: challenge._id,
+      channel: chosenChannel,
+      maskedDestination: maskDestination(chosenChannel, destination),
+      devOtp: showDevOtp ? otpCode : undefined,
+      message: `OTP sent via ${chosenChannel.toUpperCase()} to ${maskDestination(
+        chosenChannel,
+        destination
+      )}`,
     });
   } catch (err) {
     res.status(500).json({ message: "Login failed", error: err.message });
@@ -249,61 +249,84 @@ router.post("/verify-otp", async (req, res) => {
       return res.status(400).json({ message: "Challenge ID and 6-digit OTP are required" });
     }
 
-    const challenge = await OtpVerification.findById(challengeId);
+    const challenge = await OtpChallenge.findById(challengeId);
     if (!challenge) {
-      return res.status(400).json({ message: "OTP expired or invalid. Please log in again." });
+      return res.status(404).json({ message: "OTP session expired or not found. Please login again." });
     }
 
-    if (new Date() > new Date(challenge.expiresAt)) {
-      await OtpVerification.deleteOne({ _id: challenge._id });
-      return res.status(400).json({ message: "OTP has expired. Request a new code." });
+    if (challenge.expiresAt.getTime() < Date.now()) {
+      await OtpChallenge.findByIdAndDelete(challengeId);
+      return res.status(410).json({ message: "OTP expired. Please request a new login OTP." });
     }
 
     if (challenge.attempts >= 5) {
-      await OtpVerification.deleteOne({ _id: challenge._id });
-      return res.status(429).json({ message: "Too many incorrect OTP attempts. Please log in again." });
+      await OtpChallenge.findByIdAndDelete(challengeId);
+      return res.status(429).json({ message: "Too many failed OTP attempts. Please login again." });
     }
 
-    const isMatch = hashOtp(String(otp).trim()) === challenge.otpHash;
+    const isMatch = await bcrypt.compare(String(otp).trim(), challenge.otpHash);
+    if (!isMatch) {
+      challenge.attempts += 1;
+      await challenge.save();
+      const userFail = await User.findById(challenge.userId);
+      if (userFail) {
+        pushLoginHistory(userFail, {
+          timestamp: new Date(),
+          ip: challenge.ip,
+          city: challenge.city,
+          device: challenge.deviceLabel,
+          deviceId: challenge.deviceId,
+          channel: challenge.channel,
+          status: "otp_failed",
+          reason: `Invalid OTP attempt (${challenge.attempts}/5)`,
+        });
+        await userFail.save();
+      }
+      return res.status(401).json({
+        message: `Incorrect OTP. ${Math.max(0, 5 - challenge.attempts)} attempts remaining.`,
+      });
+    }
+
     const user = await User.findById(challenge.userId);
     if (!user) {
       return res.status(404).json({ message: "User not found" });
     }
 
-    if (!isMatch) {
-      challenge.attempts += 1;
-      await challenge.save();
-      return res.status(400).json({
-        message: `Invalid OTP. ${Math.max(0, 5 - challenge.attempts)} attempts remaining.`,
-      });
-    }
-
     if (challenge.trustDevice) {
-      upsertTrustedDevice(user, {
+      const idx = (user.trustedDevices || []).findIndex((d) => d.deviceId === challenge.deviceId);
+      const record = {
         deviceId: challenge.deviceId,
         label: challenge.deviceLabel,
         userAgent: challenge.userAgent,
         ip: challenge.ip,
         city: challenge.city,
-      });
+        lastUsedAt: new Date(),
+      };
+      if (idx >= 0) {
+        user.trustedDevices[idx] = record;
+      } else {
+        user.trustedDevices = [record, ...(user.trustedDevices || [])].slice(0, 10);
+      }
     }
 
-    appendLoginHistory(user, {
+    pushLoginHistory(user, {
+      timestamp: new Date(),
       ip: challenge.ip,
       city: challenge.city,
       device: challenge.deviceLabel,
       deviceId: challenge.deviceId,
       channel: challenge.channel,
-      status: "otp_verified",
-      reason: challenge.trustDevice ? "OTP verified & device added to trusted list" : "OTP verified (one-time session)",
+      status: "success",
+      reason: "OTP verified successfully",
     });
+
     await user.save();
-    await OtpVerification.deleteOne({ _id: challenge._id });
+    await OtpChallenge.findByIdAndDelete(challengeId);
 
     const token = signToken(user);
     res.json({
       token,
-      user: buildUserPayload(user),
+      user: serializeUser(user),
     });
   } catch (err) {
     res.status(500).json({ message: "OTP verification failed", error: err.message });
@@ -313,53 +336,63 @@ router.post("/verify-otp", async (req, res) => {
 router.post("/resend-otp", async (req, res) => {
   try {
     const { challengeId, channel } = req.body;
-    const existing = challengeId ? await OtpVerification.findById(challengeId) : null;
-    if (!existing) {
-      return res.status(400).json({ message: "Active OTP session not found. Please log in again." });
+    const challenge = await OtpChallenge.findById(challengeId);
+    if (!challenge) {
+      return res.status(404).json({ message: "OTP challenge expired. Please login again." });
     }
 
-    const user = await User.findById(existing.userId);
+    const user = await User.findById(challenge.userId);
     if (!user) {
       return res.status(404).json({ message: "User not found" });
     }
 
-    const nextChannel = channel === "sms" && user.phone ? "sms" : channel === "email" ? "email" : existing.channel;
-    const destination = nextChannel === "sms" ? user.phone : user.email;
-    const code = generateOtpCode();
+    const nextChannel =
+      channel === "sms" && user.phone && user.phone.trim()
+        ? "sms"
+        : channel === "email"
+        ? "email"
+        : challenge.channel;
 
-    existing.channel = nextChannel;
-    existing.destination = destination;
-    existing.otpHash = hashOtp(code);
-    existing.attempts = 0;
-    existing.expiresAt = new Date(Date.now() + 5 * 60 * 1000);
-    await existing.save();
+    const destination = nextChannel === "sms" ? user.phone.trim() : user.email;
+    const otpCode = String(crypto.randomInt(100000, 999999));
+    challenge.otpHash = await bcrypt.hash(otpCode, 8);
+    challenge.channel = nextChannel;
+    challenge.destination = destination;
+    challenge.attempts = 0;
+    challenge.expiresAt = new Date(Date.now() + 10 * 60 * 1000);
+    await challenge.save();
 
-    const notify = await sendOtpNotification({
+    const delivery = await sendOtpNotification({
       channel: nextChannel,
-      destination,
-      code,
-      deviceLabel: existing.deviceLabel,
-      city: existing.city,
+      toEmail: user.email,
+      toPhone: user.phone,
+      otp: otpCode,
+      deviceLabel: challenge.deviceLabel,
+      ip: challenge.ip,
     });
+
+    const showDevOtp =
+      process.env.NODE_ENV !== "production" || delivery.mode === "console_fallback";
 
     res.json({
-      challengeId: existing._id,
+      challengeId: challenge._id,
       channel: nextChannel,
-      message: `New OTP sent via ${nextChannel.toUpperCase()}.`,
-      ...(notify.devOtp ? { devOtp: notify.devOtp } : {}),
+      maskedDestination: maskDestination(nextChannel, destination),
+      devOtp: showDevOtp ? otpCode : undefined,
+      message: `New OTP sent via ${nextChannel.toUpperCase()}`,
     });
   } catch (err) {
-    res.status(500).json({ message: "Could not resend OTP", error: err.message });
+    res.status(500).json({ message: "Failed to resend OTP", error: err.message });
   }
 });
 
 router.get("/me", authRequired, async (req, res) => {
   try {
-    const user = await User.findById(req.user.id).select("-password");
+    const user = await User.findById(req.user.id);
     if (!user) return res.status(404).json({ message: "User not found" });
-    res.json(buildUserPayload(user));
+    res.json({ user: serializeUser(user) });
   } catch (err) {
-    res.status(500).json({ message: "Failed to load profile" });
+    res.status(500).json({ message: "Failed to load profile", error: err.message });
   }
 });
 
@@ -369,33 +402,33 @@ router.patch("/preferences", authRequired, async (req, res) => {
     const user = await User.findById(req.user.id);
     if (!user) return res.status(404).json({ message: "User not found" });
 
-    if (["auto", "light", "dark"].includes(preferredTheme)) {
+    if (preferredTheme && ["auto", "light", "dark"].includes(preferredTheme)) {
       user.preferredTheme = preferredTheme;
     }
-    if (typeof phone === "string") {
-      user.phone = phone.trim();
+    if (phone !== undefined) {
+      user.phone = String(phone).trim();
     }
 
     await user.save();
-    res.json({ user: buildUserPayload(user) });
+    res.json({ user: serializeUser(user) });
   } catch (err) {
-    res.status(500).json({ message: "Failed to update preferences" });
+    res.status(500).json({ message: "Failed to update preferences", error: err.message });
   }
 });
 
 router.get("/security-activity", authRequired, async (req, res) => {
   try {
-    const user = await User.findById(req.user.id).select("trustedDevices loginHistory phone preferredTheme");
+    const user = await User.findById(req.user.id);
     if (!user) return res.status(404).json({ message: "User not found" });
 
     res.json({
-      preferredTheme: user.preferredTheme || "auto",
-      phone: user.phone || "",
       trustedDevices: user.trustedDevices || [],
       loginHistory: user.loginHistory || [],
+      preferredTheme: user.preferredTheme || "auto",
+      phone: user.phone || "",
     });
   } catch (err) {
-    res.status(500).json({ message: "Failed to load security activity" });
+    res.status(500).json({ message: "Failed to load security activity", error: err.message });
   }
 });
 
@@ -408,10 +441,12 @@ router.delete("/trusted-devices/:deviceId", authRequired, async (req, res) => {
       (d) => d.deviceId !== req.params.deviceId
     );
     await user.save();
-
-    res.json({ trustedDevices: user.trustedDevices });
+    res.json({
+      message: "Trusted device removed",
+      trustedDevices: user.trustedDevices,
+    });
   } catch (err) {
-    res.status(500).json({ message: "Failed to remove trusted device" });
+    res.status(500).json({ message: "Failed to remove device", error: err.message });
   }
 });
 

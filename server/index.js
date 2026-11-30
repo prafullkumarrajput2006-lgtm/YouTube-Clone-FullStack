@@ -4,14 +4,15 @@ const express = require("express");
 const mongoose = require("mongoose");
 const cors = require("cors");
 const { Server } = require("socket.io");
-
-const authRoutes = require("./routes/authRoutes");
 const videoRoutes = require("./routes/videoRoutes");
+const authRoutes = require("./routes/authRoutes");
 const subscriptionRoutes = require("./routes/subscriptionRoutes");
 const downloadRoutes = require("./routes/downloadRoutes");
 
 const app = express();
 const server = http.createServer(app);
+const PORT = process.env.PORT || 5000;
+
 const io = new Server(server, {
   cors: {
     origin: "*",
@@ -19,71 +20,77 @@ const io = new Server(server, {
   },
 });
 
-const PORT = process.env.PORT || 5000;
-
 app.use(cors());
-app.use(express.json());
+app.use(express.json({ limit: "2mb" }));
+
+app.get("/", (req, res) => {
+  res.json({
+    status: "OK",
+    message: "VideoHub Backend + WebRTC Signaling Server Running",
+  });
+});
 
 app.use("/api/auth", authRoutes);
 app.use("/api/videos", videoRoutes);
 app.use("/api/subscriptions", subscriptionRoutes);
 app.use("/api/downloads", downloadRoutes);
 
-app.get("/", (req, res) => {
-  res.json({ status: "ok", service: "VideoHub API" });
-});
-
-// In-memory video call rooms state
+const MAX_ROOM_PARTICIPANTS = 8;
 const callRooms = new Map();
 
-function sanitizeRoomState(room) {
+function serializeRoom(roomId) {
+  const room = callRooms.get(roomId);
+  if (!room) return null;
   return {
-    roomId: room.roomId,
+    roomId,
     hostSocketId: room.hostSocketId,
     locked: room.locked,
+    hasPasscode: Boolean(room.passcode),
+    maxParticipants: MAX_ROOM_PARTICIPANTS,
     permissions: room.permissions,
     participants: Array.from(room.participants.values()),
   };
 }
 
 io.on("connection", (socket) => {
-  socket.on("call:join", ({ roomId, userName, audioEnabled = true, videoEnabled = true }) => {
-    const cleanRoomId = String(roomId || "").trim().slice(0, 64);
-    if (!cleanRoomId) return;
+  socket.on("call:join", ({ roomId, userName, passcode, audioEnabled = true, videoEnabled = true }) => {
+    const cleanRoom = String(roomId || "").trim();
+    if (!cleanRoom) {
+      socket.emit("call:error", { message: "Room ID is required" });
+      return;
+    }
 
-    let room = callRooms.get(cleanRoomId);
+    let room = callRooms.get(cleanRoom);
     if (!room) {
       room = {
-        roomId: cleanRoomId,
         hostSocketId: socket.id,
         locked: false,
-        permissions: {
-          allowScreenShare: true,
-          allowChat: true,
-        },
+        passcode: passcode ? String(passcode).trim() : "",
+        permissions: { allowScreenShare: true, allowChat: true },
         participants: new Map(),
       };
-      callRooms.set(cleanRoomId, room);
+      callRooms.set(cleanRoom, room);
+    } else {
+      if (room.locked) {
+        socket.emit("call:error", { message: "Meeting is locked by the host." });
+        return;
+      }
+      if (room.passcode && room.passcode !== String(passcode || "").trim()) {
+        socket.emit("call:error", { message: "Incorrect meeting passcode." });
+        return;
+      }
+      if (room.participants.size >= MAX_ROOM_PARTICIPANTS) {
+        socket.emit("call:error", {
+          message: `Maximum participant limit (${MAX_ROOM_PARTICIPANTS}) reached.`,
+        });
+        return;
+      }
     }
 
-    if (room.locked && room.hostSocketId !== socket.id) {
-      socket.emit("call:error", { message: "Meeting room is locked by the host." });
-      return;
-    }
-
-    if (room.participants.size >= 12) {
-      socket.emit("call:error", { message: "Room reached maximum participant limit (12)." });
-      return;
-    }
-
-    socket.join(cleanRoomId);
-    socket.data.roomId = cleanRoomId;
-
-    const isHost = room.hostSocketId === socket.id;
     const participant = {
       socketId: socket.id,
-      name: String(userName || "Guest").trim().slice(0, 40) || "Guest",
-      isHost,
+      name: String(userName || "Guest").trim() || "Guest",
+      isHost: room.hostSocketId === socket.id,
       isCoHost: false,
       audioEnabled: Boolean(audioEnabled),
       videoEnabled: Boolean(videoEnabled),
@@ -91,21 +98,21 @@ io.on("connection", (socket) => {
       screenSharing: false,
     };
 
+    const existingPeers = Array.from(room.participants.values());
     room.participants.set(socket.id, participant);
+    socket.join(cleanRoom);
+    socket.data.roomId = cleanRoom;
 
     socket.emit("call:joined", {
-      roomId: cleanRoomId,
       selfSocketId: socket.id,
-      existingPeers: Array.from(room.participants.values()).filter((p) => p.socketId !== socket.id),
-      roomState: sanitizeRoomState(room),
+      existingPeers,
+      roomState: serializeRoom(cleanRoom),
     });
 
-    socket.to(cleanRoomId).emit("call:peer-joined", {
+    socket.to(cleanRoom).emit("call:peer-joined", {
       peer: participant,
-      roomState: sanitizeRoomState(room),
+      roomState: serializeRoom(cleanRoom),
     });
-
-    io.to(cleanRoomId).emit("call:room-updated", sanitizeRoomState(room));
   });
 
   socket.on("call:signal", ({ targetSocketId, signal }) => {
@@ -116,45 +123,43 @@ io.on("connection", (socket) => {
     });
   });
 
-  socket.on("call:media-state", ({ audioEnabled, videoEnabled, screenSharing, handRaised }) => {
+  socket.on("call:media-state", (updates) => {
     const roomId = socket.data.roomId;
     const room = roomId ? callRooms.get(roomId) : null;
-    const p = room?.participants.get(socket.id);
-    if (!room || !p) return;
+    if (!room) return;
+    const p = room.participants.get(socket.id);
+    if (!p) return;
 
-    if (typeof audioEnabled === "boolean") p.audioEnabled = audioEnabled;
-    if (typeof videoEnabled === "boolean") p.videoEnabled = videoEnabled;
-    if (typeof screenSharing === "boolean") {
-      if (screenSharing && !room.permissions.allowScreenShare && !p.isHost && !p.isCoHost) {
-        socket.emit("call:error", { message: "Screen sharing is restricted by host." });
+    if (typeof updates.audioEnabled === "boolean") p.audioEnabled = updates.audioEnabled;
+    if (typeof updates.videoEnabled === "boolean") p.videoEnabled = updates.videoEnabled;
+    if (typeof updates.handRaised === "boolean") p.handRaised = updates.handRaised;
+    if (typeof updates.screenSharing === "boolean") {
+      if (updates.screenSharing && !room.permissions.allowScreenShare && !p.isHost && !p.isCoHost) {
+        socket.emit("call:error", { message: "Host disabled screen sharing for participants." });
         return;
       }
-      p.screenSharing = screenSharing;
+      p.screenSharing = updates.screenSharing;
     }
-    if (typeof handRaised === "boolean") p.handRaised = handRaised;
 
-    io.to(roomId).emit("call:room-updated", sanitizeRoomState(room));
+    io.to(roomId).emit("call:room-updated", serializeRoom(roomId));
   });
 
   socket.on("call:chat", ({ message, fileMeta }) => {
     const roomId = socket.data.roomId;
     const room = roomId ? callRooms.get(roomId) : null;
-    const sender = room?.participants.get(socket.id);
-    if (!room || !sender) return;
-
-    if (!room.permissions.allowChat && !sender.isHost && !sender.isCoHost) {
-      socket.emit("call:error", { message: "In-call chat is disabled by host." });
+    if (!room) return;
+    const p = room.participants.get(socket.id);
+    if (!p) return;
+    if (!room.permissions.allowChat && !p.isHost && !p.isCoHost) {
+      socket.emit("call:error", { message: "Chat is restricted by the host." });
       return;
     }
 
-    const cleanText = String(message || "").trim().slice(0, 500);
-    if (!cleanText && !fileMeta) return;
-
     io.to(roomId).emit("call:chat", {
-      id: `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-      senderName: sender.name,
+      id: `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      senderName: p.name,
       senderSocketId: socket.id,
-      message: cleanText,
+      message: String(message || "").slice(0, 1000),
       fileMeta: fileMeta || null,
       timestamp: new Date().toISOString(),
     });
@@ -164,86 +169,71 @@ io.on("connection", (socket) => {
     const roomId = socket.data.roomId;
     const room = roomId ? callRooms.get(roomId) : null;
     if (!room) return;
-
     const actor = room.participants.get(socket.id);
     if (!actor || (!actor.isHost && !actor.isCoHost)) return;
 
-    if (action === "mute-user" && targetSocketId) {
+    if (action === "toggle-lock") {
+      room.locked = !room.locked;
+      io.to(roomId).emit("call:room-updated", serializeRoom(roomId));
+    } else if (action === "update-permissions" && permissions) {
+      room.permissions = { ...room.permissions, ...permissions };
+      io.to(roomId).emit("call:room-updated", serializeRoom(roomId));
+    } else if (action === "mute-user" && targetSocketId) {
       const target = room.participants.get(targetSocketId);
       if (target) {
         target.audioEnabled = false;
         io.to(targetSocketId).emit("call:force-mute");
+        io.to(roomId).emit("call:room-updated", serializeRoom(roomId));
       }
-    } else if (action === "kick-user" && targetSocketId && targetSocketId !== room.hostSocketId) {
-      const target = room.participants.get(targetSocketId);
-      if (target) {
-        room.participants.delete(targetSocketId);
-        io.to(targetSocketId).emit("call:kicked");
-        const targetSock = io.sockets.sockets.get(targetSocketId);
-        if (targetSock) {
-          targetSock.leave(roomId);
-          targetSock.data.roomId = null;
-        }
-        socket.to(roomId).emit("call:peer-left", { socketId: targetSocketId });
-      }
-    } else if (action === "toggle-lock" && actor.isHost) {
-      room.locked = !room.locked;
     } else if (action === "toggle-cohost" && targetSocketId && actor.isHost) {
       const target = room.participants.get(targetSocketId);
-      if (target && !target.isHost) {
+      if (target) {
         target.isCoHost = !target.isCoHost;
+        io.to(roomId).emit("call:room-updated", serializeRoom(roomId));
       }
-    } else if (action === "update-permissions" && permissions) {
-      room.permissions = {
-        allowScreenShare:
-          typeof permissions.allowScreenShare === "boolean"
-            ? permissions.allowScreenShare
-            : room.permissions.allowScreenShare,
-        allowChat:
-          typeof permissions.allowChat === "boolean"
-            ? permissions.allowChat
-            : room.permissions.allowChat,
-      };
+    } else if (action === "kick-user" && targetSocketId) {
+      const targetSocket = io.sockets.sockets.get(targetSocketId);
+      if (targetSocket) {
+        targetSocket.emit("call:kicked");
+        targetSocket.leave(roomId);
+        targetSocket.data.roomId = null;
+      }
+      room.participants.delete(targetSocketId);
+      io.to(roomId).emit("call:peer-left", {
+        socketId: targetSocketId,
+        roomState: serializeRoom(roomId),
+      });
     }
-
-    io.to(roomId).emit("call:room-updated", sanitizeRoomState(room));
   });
 
-  socket.on("call:leave", () => {
-    handlePeerLeave(socket);
-  });
-
-  socket.on("disconnect", () => {
-    handlePeerLeave(socket);
-  });
-
-  function handlePeerLeave(sock) {
-    const roomId = sock.data.roomId;
+  const leaveCurrentRoom = () => {
+    const roomId = socket.data.roomId;
     if (!roomId) return;
     const room = callRooms.get(roomId);
-    sock.leave(roomId);
-    sock.data.roomId = null;
+    socket.leave(roomId);
+    socket.data.roomId = null;
     if (!room) return;
 
-    room.participants.delete(sock.id);
-    sock.to(roomId).emit("call:peer-left", { socketId: sock.id });
-
+    room.participants.delete(socket.id);
     if (room.participants.size === 0) {
       callRooms.delete(roomId);
       return;
     }
-
-    if (room.hostSocketId === sock.id) {
+    if (room.hostSocketId === socket.id) {
       const nextHost = room.participants.values().next().value;
       if (nextHost) {
-        room.hostSocketId = nextHost.socketId;
         nextHost.isHost = true;
-        nextHost.isCoHost = false;
+        room.hostSocketId = nextHost.socketId;
       }
     }
+    io.to(roomId).emit("call:peer-left", {
+      socketId: socket.id,
+      roomState: serializeRoom(roomId),
+    });
+  };
 
-    io.to(roomId).emit("call:room-updated", sanitizeRoomState(room));
-  }
+  socket.on("call:leave", leaveCurrentRoom);
+  socket.on("disconnect", leaveCurrentRoom);
 });
 
 mongoose
@@ -254,4 +244,5 @@ mongoose
   })
   .catch((err) => {
     console.error("MongoDB connection error:", err.message);
+    process.exit(1);
   });

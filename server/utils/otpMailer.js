@@ -26,6 +26,21 @@ function parseDeviceInfo(req) {
     ? "Linux"
     : "Unknown OS";
 
+  let deviceModel = "Standard PC";
+  if (/iphone/i.test(ua)) deviceModel = "Apple iPhone";
+  else if (/ipad/i.test(ua)) deviceModel = "Apple iPad";
+  else if (/sm-[a-z0-9]+/i.test(ua)) {
+    const m = ua.match(/(sm-[a-z0-9]+)/i);
+    deviceModel = m ? `Samsung ${m[1].toUpperCase()}` : "Samsung Galaxy";
+  } else if (/pixel\s?[0-9a-z]+/i.test(ua)) {
+    const m = ua.match(/(pixel\s?[0-9a-z]+)/i);
+    deviceModel = m ? `Google ${m[1]}` : "Google Pixel";
+  } else if (/macintosh/i.test(ua)) {
+    deviceModel = "Apple Mac";
+  } else if (/windows nt/i.test(ua)) {
+    deviceModel = "Windows PC";
+  }
+
   let browser = "Browser";
   if (/edg\//i.test(ua)) {
     const m = ua.match(/edg\/([\d.]+)/i);
@@ -45,11 +60,47 @@ function parseDeviceInfo(req) {
   }
 
   return {
-    label: `${browser} on ${os} (${deviceType})`,
+    label: `${browser} on ${os} (${deviceType} • ${deviceModel})`,
     userAgent: ua.slice(0, 180),
     browser,
     os,
     deviceType,
+    deviceModel,
+  };
+}
+
+async function lookupGeoLocation(ip) {
+  const cleanIp = String(ip || "").replace("::ffff:", "").trim();
+  if (!cleanIp || cleanIp === "127.0.0.1" || cleanIp === "::1" || cleanIp.startsWith("192.168.")) {
+    return {
+      city: "Delhi",
+      state: "Delhi",
+      country: "India",
+      formatted: "Delhi, Delhi, India (IST)",
+    };
+  }
+  try {
+    const controller = new AbortController();
+    const t = setTimeout(() => controller.abort(), 2000);
+    const resp = await fetch(`https://ipapi.co/${encodeURIComponent(cleanIp)}/json/`, {
+      signal: controller.signal,
+    });
+    clearTimeout(t);
+    if (resp.ok) {
+      const d = await resp.json();
+      if (d && !d.error && (d.city || d.region || d.country_name)) {
+        const city = d.city || "Unknown City";
+        const state = d.region || "Unknown State";
+        const country = d.country_name || "India";
+        return { city, state, country, formatted: `${city}, ${state}, ${country}` };
+      }
+    }
+  } catch {}
+  return {
+    city: "Delhi",
+    state: "Delhi",
+    country: "India",
+    formatted: "Delhi, Delhi, India (IST)",
   };
 }
 
@@ -105,14 +156,22 @@ async function sendSubscriptionReceiptEmail({
   expiresAt,
 }) {
   const transport = createMailerTransport();
+  const supportContact = process.env.SUPPORT_EMAIL || "support@videohub.in | +91-11-4000-2026";
   if (transport && to) {
     await transport.sendMail({
       from: process.env.SMTP_FROM || process.env.SMTP_USER,
       to,
-      subject: `VideoHub Subscription Receipt — ${invoiceNumber}`,
-      text: `Hi ${userName}, your ${planName} plan (INR ${amountInr}) is active until ${new Date(
-        expiresAt
-      ).toLocaleDateString("en-IN")}. Invoice: ${invoiceNumber}, Order: ${orderId}, Payment: ${paymentId}.`,
+      subject: `VideoHub Subscription Receipt & Invoice — ${invoiceNumber}`,
+      text: [
+        `Hi ${userName},`,
+        `Thank you for subscribing to VideoHub ${planName}.`,
+        `Invoice Number: ${invoiceNumber}`,
+        `Amount Paid: INR ${amountInr}`,
+        `Order ID: ${orderId}`,
+        `Payment ID: ${paymentId}`,
+        `Valid Until: ${new Date(expiresAt).toLocaleDateString("en-IN")}`,
+        `Support Contact: ${supportContact}`,
+      ].join("\n"),
     });
   }
 }
@@ -120,6 +179,7 @@ async function sendSubscriptionReceiptEmail({
 module.exports = {
   getClientIp,
   parseDeviceInfo,
+  lookupGeoLocation,
   maskDestination,
   sendOtpNotification,
   sendSubscriptionReceiptEmail,
