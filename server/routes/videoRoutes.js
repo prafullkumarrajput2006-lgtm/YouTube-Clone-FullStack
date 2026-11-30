@@ -81,7 +81,7 @@ router.post("/translate", async (req, res) => {
       return res.status(400).json({ message: "Text is required for translation" });
     }
     const cleanText = String(text).trim();
-    const targetCode = targetLang === "Hindi" ? "hi" : "en";
+    const codeMap = { Hindi: "hi", English: "en", Spanish: "es", French: "fr", German: "de" }; const targetCode = codeMap[targetLang] || "en";
     const sourceCode = /[\u0900-\u097F]/.test(cleanText) ? "hi" : "en";
 
     if (sourceCode === targetCode && targetLang !== "Hinglish") {
